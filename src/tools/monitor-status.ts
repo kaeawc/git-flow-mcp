@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { type ToolMetadata, type InferSchema } from "xmcp";
-import { execSync } from "child_process";
+import {
+  executeGitCommand,
+  executeCommandSafely,
+  validateBranchName,
+  sanitizeErrorMessage,
+} from "../utils/security";
 
 // Define the schema for tool parameters
 export const schema = {
@@ -24,33 +29,15 @@ export const metadata: ToolMetadata = {
   },
 };
 
-// Helper function to execute commands safely
-function executeCommand(command: string): { stdout: string; success: boolean; error?: string } {
-  try {
-    const stdout = execSync(command, {
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-      cwd: process.cwd()
-    });
-    return { stdout: stdout.trim(), success: true };
-  } catch (error: any) {
-    return {
-      stdout: "",
-      success: false,
-      error: error.stderr?.toString() || error.message
-    };
-  }
-}
-
 // Helper function to get current branch
-function getCurrentBranch(): string | null {
-  const result = executeCommand("git branch --show-current");
+async function getCurrentBranch(): Promise<string | null> {
+  const result = await executeGitCommand(["branch", "--show-current"]);
   return result.success ? result.stdout : null;
 }
 
 // Helper function to detect platform
-function detectPlatform(): "github" | "gitlab" | "unknown" {
-  const result = executeCommand("git remote get-url origin");
+async function detectPlatform(): Promise<"github" | "gitlab" | "unknown"> {
+  const result = await executeGitCommand(["remote", "get-url", "origin"]);
   if (!result.success) {return "unknown";}
 
   const url = result.stdout.toLowerCase();
@@ -63,8 +50,8 @@ function detectPlatform(): "github" | "gitlab" | "unknown" {
 }
 
 // Helper function to check CLI availability
-function isCliAvailable(cli: string): boolean {
-  const result = executeCommand(`which ${cli}`);
+async function isCliAvailable(cli: string): Promise<boolean> {
+  const result = await executeCommandSafely("which", [cli]);
   return result.success;
 }
 
@@ -81,29 +68,32 @@ export default async function monitorStatus({
   const warnings: string[] = [];
 
   try {
+    // Validate input
+    const validatedBranch = branch ? validateBranchName(branch) : undefined;
+
     // Verify we're in a git repository
-    const gitCheckResult = executeCommand("git rev-parse --git-dir");
+    const gitCheckResult = await executeGitCommand(["rev-parse", "--git-dir"]);
     if (!gitCheckResult.success) {
       throw new Error("Not in a git repository");
     }
 
     // Determine working branch
-    const currentBranch = getCurrentBranch();
-    const workingBranch = branch || currentBranch;
+    const currentBranch = await getCurrentBranch();
+    const workingBranch = validatedBranch || (currentBranch ? validateBranchName(currentBranch) : null);
 
     if (!workingBranch && target !== "all") {
       throw new Error("Cannot determine working branch (detached HEAD and no branch specified)");
     }
 
     // Detect platform
-    const platform = detectPlatform();
+    const platform = await detectPlatform();
     if (platform === "unknown") {
       throw new Error("Unable to detect platform (GitHub or GitLab) from remote URL");
     }
 
     // Check CLI availability
     const cliTool = platform === "github" ? "gh" : "glab";
-    if (!isCliAvailable(cliTool)) {
+    if (!(await isCliAvailable(cliTool))) {
       throw new Error(`${cliTool} CLI tool is not installed or not in PATH`);
     }
 
@@ -133,12 +123,12 @@ export default async function monitorStatus({
       throw new Error(`Unknown target: ${target}`);
     }
 
-  } catch (error: any) {
+  } catch (error: unknown) {
     return {
       content: [
         {
           type: "text",
-          text: `❌ Failed to monitor ${target}: ${error.message}\n\n` +
+          text: `❌ Failed to monitor ${target}: ${sanitizeErrorMessage(error)}\n\n` +
                 `**Steps completed:**\n${steps.map(step => `• ${step}`).join("\n")}`
         }
       ],
@@ -158,16 +148,30 @@ async function monitorPRStatus(
 
   // Find PR for branch if not specified
   if (!actualPrNumber && branch) {
-    const findCommand = platform === "github"
-      ? `gh pr list --head ${branch} --json number --jq '.[0].number'`
-      : `glab mr list --source-branch ${branch} --json | jq -r '.[0].iid'`;
+    const validatedBranch = validateBranchName(branch);
+    let findResult;
+    if (platform === "github") {
+      findResult = await executeCommandSafely("gh", ["pr", "list", "--head", validatedBranch, "--json", "number", "--jq", ".[0].number"]);
+    } else {
+      findResult = await executeCommandSafely("glab", ["mr", "list", "--source-branch", validatedBranch, "--json"]);
+      // Parse JSON result for GitLab
+      if (findResult.success) {
+        try {
+          const json = JSON.parse(findResult.stdout);
+          if (json && json.length > 0) {
+            findResult.stdout = json[0].iid.toString();
+          }
+        } catch {
+          findResult.success = false;
+        }
+      }
+    }
 
-    const findResult = executeCommand(findCommand);
     if (findResult.success && findResult.stdout.trim() && findResult.stdout !== "null") {
       actualPrNumber = parseInt(findResult.stdout.trim());
-      steps.push(`Found ${platform === "github" ? "PR" : "MR"} #${actualPrNumber} for branch ${branch}`);
+      steps.push(`Found ${platform === "github" ? "PR" : "MR"} #${actualPrNumber} for branch ${validatedBranch}`);
     } else {
-      throw new Error(`No ${platform === "github" ? "PR" : "MR"} found for branch ${branch}`);
+      throw new Error(`No ${platform === "github" ? "PR" : "MR"} found for branch ${validatedBranch}`);
     }
   }
 
@@ -176,11 +180,12 @@ async function monitorPRStatus(
   }
 
   // Get PR status
-  const statusCommand = platform === "github"
-    ? `gh pr view ${actualPrNumber} --json state,title,mergeable,reviews,statusCheckRollup`
-    : `glab mr view ${actualPrNumber} --json`;
-
-  const statusResult = executeCommand(statusCommand);
+  let statusResult;
+  if (platform === "github") {
+    statusResult = await executeCommandSafely("gh", ["pr", "view", actualPrNumber.toString(), "--json", "state,title,mergeable,reviews,statusCheckRollup"]);
+  } else {
+    statusResult = await executeCommandSafely("glab", ["mr", "view", actualPrNumber.toString(), "--json"]);
+  }
   if (!statusResult.success) {
     throw new Error(`Failed to get PR status: ${statusResult.error}`);
   }
@@ -259,14 +264,13 @@ async function monitorCIStatus(
   }
 
   // Get CI status for branch
-  let ciCommand: string;
+  const validatedBranch = validateBranchName(branch);
+  let ciResult;
   if (platform === "github") {
-    ciCommand = `gh run list --branch ${branch} --limit 10 --json status,conclusion,workflowName,createdAt`;
+    ciResult = await executeCommandSafely("gh", ["run", "list", "--branch", validatedBranch, "--limit", "10", "--json", "status,conclusion,workflowName,createdAt"]);
   } else {
-    ciCommand = "glab ci list --pipeline-ids --limit 10 --json";
+    ciResult = await executeCommandSafely("glab", ["ci", "list", "--pipeline-ids", "--limit", "10", "--json"]);
   }
-
-  const ciResult = executeCommand(ciCommand);
   if (!ciResult.success) {
     throw new Error(`Failed to get CI status: ${ciResult.error}`);
   }
@@ -356,14 +360,28 @@ async function monitorFeedback(
 
   // Find PR for branch if not specified
   if (!actualPrNumber && branch) {
-    const findCommand = platform === "github"
-      ? `gh pr list --head ${branch} --json number --jq '.[0].number'`
-      : `glab mr list --source-branch ${branch} --json | jq -r '.[0].iid'`;
+    const validatedBranch = validateBranchName(branch);
+    let findResult;
+    if (platform === "github") {
+      findResult = await executeCommandSafely("gh", ["pr", "list", "--head", validatedBranch, "--json", "number", "--jq", ".[0].number"]);
+    } else {
+      findResult = await executeCommandSafely("glab", ["mr", "list", "--source-branch", validatedBranch, "--json"]);
+      // Parse JSON result for GitLab
+      if (findResult.success) {
+        try {
+          const json = JSON.parse(findResult.stdout);
+          if (json && json.length > 0) {
+            findResult.stdout = json[0].iid.toString();
+          }
+        } catch {
+          findResult.success = false;
+        }
+      }
+    }
 
-    const findResult = executeCommand(findCommand);
     if (findResult.success && findResult.stdout.trim() && findResult.stdout !== "null") {
       actualPrNumber = parseInt(findResult.stdout.trim());
-      steps.push(`Found ${platform === "github" ? "PR" : "MR"} #${actualPrNumber} for branch ${branch}`);
+      steps.push(`Found ${platform === "github" ? "PR" : "MR"} #${actualPrNumber} for branch ${validatedBranch}`);
     }
   }
 
@@ -372,11 +390,12 @@ async function monitorFeedback(
   }
 
   // Get feedback (comments, reviews)
-  const feedbackCommand = platform === "github"
-    ? `gh pr view ${actualPrNumber} --json comments,reviews`
-    : `glab mr view ${actualPrNumber} --json`;
-
-  const feedbackResult = executeCommand(feedbackCommand);
+  let feedbackResult;
+  if (platform === "github") {
+    feedbackResult = await executeCommandSafely("gh", ["pr", "view", actualPrNumber.toString(), "--json", "comments,reviews"]);
+  } else {
+    feedbackResult = await executeCommandSafely("glab", ["mr", "view", actualPrNumber.toString(), "--json"]);
+  }
   if (!feedbackResult.success) {
     throw new Error(`Failed to get feedback: ${feedbackResult.error}`);
   }
@@ -478,15 +497,18 @@ async function monitorBranchStatus(
   const branchInfo: string[] = [];
 
   // Check if branch exists locally and remotely
-  const localExists = executeCommand(`git branch --list ${branch}`).success;
-  const remoteExists = executeCommand(`git ls-remote --heads origin ${branch}`).success;
+  const validatedBranch = validateBranchName(branch);
+  const localExistsResult = await executeGitCommand(["branch", "--list", validatedBranch]);
+  const localExists = localExistsResult.success && localExistsResult.stdout.includes(validatedBranch);
+  const remoteExistsResult = await executeGitCommand(["ls-remote", "--heads", "origin", validatedBranch]);
+  const remoteExists = remoteExistsResult.success && remoteExistsResult.stdout.trim().length > 0;
 
   branchInfo.push(`**Local branch:** ${localExists ? "✅ Exists" : "❌ Not found"}`);
   branchInfo.push(`**Remote branch:** ${remoteExists ? "✅ Exists" : "❌ Not found"}`);
 
   // Get ahead/behind info if both exist
   if (localExists && remoteExists) {
-    const aheadBehind = executeCommand(`git rev-list --left-right --count origin/${branch}...${branch}`);
+    const aheadBehind = await executeGitCommand(["rev-list", "--left-right", "--count", `origin/${validatedBranch}...${validatedBranch}`]);
     if (aheadBehind.success) {
       const [behind, ahead] = aheadBehind.stdout.split("\t").map(n => parseInt(n) || 0);
       branchInfo.push(`**Status:** ${ahead} ahead, ${behind} behind remote`);
@@ -494,9 +516,9 @@ async function monitorBranchStatus(
   }
 
   // Check for uncommitted changes if on this branch
-  const currentBranch = getCurrentBranch();
-  if (currentBranch === branch) {
-    const status = executeCommand("git status --porcelain");
+  const currentBranch = await getCurrentBranch();
+  if (currentBranch === validatedBranch) {
+    const status = await executeGitCommand(["status", "--porcelain"]);
     if (status.success) {
       const changes = status.stdout.split("\n").filter(line => line.trim()).length;
       branchInfo.push(`**Working directory:** ${changes === 0 ? "✅ Clean" : `⚠️ ${changes} uncommitted changes`}`);
@@ -504,18 +526,18 @@ async function monitorBranchStatus(
   }
 
   // Get last commit info
-  const lastCommit = executeCommand(`git log -1 --format="%h %s (%ar)" ${branch}`);
+  const lastCommit = await executeGitCommand(["log", "-1", "--format=%h %s (%ar)", validatedBranch]);
   if (lastCommit.success) {
     branchInfo.push(`**Last commit:** ${lastCommit.stdout}`);
   }
 
-  steps.push(`Analyzed branch status for ${branch}`);
+  steps.push(`Analyzed branch status for ${validatedBranch}`);
 
   return {
     content: [
       {
         type: "text",
-        text: `🌿 **Branch Status: ${branch}**\n\n` +
+        text: `🌿 **Branch Status: ${validatedBranch}**\n\n` +
               branchInfo.join("\n") +
               `\n\n**Steps performed:**\n${steps.map(step => `• ${step}`).join("\n")}`
       }
@@ -537,8 +559,8 @@ async function monitorAllStatus(
     try {
       const branchResult = await monitorBranchStatus(platform, branch, false, [], []);
       results.push(branchResult.content[0].text);
-    } catch (error: any) {
-      warnings.push(`Branch monitoring failed: ${error.message}`);
+    } catch (error: unknown) {
+      warnings.push(`Branch monitoring failed: ${sanitizeErrorMessage(error)}`);
     }
   }
 
@@ -546,8 +568,8 @@ async function monitorAllStatus(
   try {
     const prResult = await monitorPRStatus(platform, branch, undefined, false, [], []);
     results.push(prResult.content[0].text);
-  } catch (error: any) {
-    warnings.push(`PR monitoring failed: ${error.message}`);
+  } catch (error: unknown) {
+    warnings.push(`PR monitoring failed: ${sanitizeErrorMessage(error)}`);
   }
 
   // Monitor CI
@@ -555,8 +577,8 @@ async function monitorAllStatus(
     try {
       const ciResult = await monitorCIStatus(platform, branch, false, [], []);
       results.push(ciResult.content[0].text);
-    } catch (error: any) {
-      warnings.push(`CI monitoring failed: ${error.message}`);
+    } catch (error: unknown) {
+      warnings.push(`CI monitoring failed: ${sanitizeErrorMessage(error)}`);
     }
   }
 
@@ -564,8 +586,8 @@ async function monitorAllStatus(
   try {
     const feedbackResult = await monitorFeedback(platform, branch, undefined, undefined, true, false, [], []);
     results.push(feedbackResult.content[0].text);
-  } catch (error: any) {
-    warnings.push(`Feedback monitoring failed: ${error.message}`);
+  } catch (error: unknown) {
+    warnings.push(`Feedback monitoring failed: ${sanitizeErrorMessage(error)}`);
   }
 
   steps.push("Completed comprehensive status monitoring");

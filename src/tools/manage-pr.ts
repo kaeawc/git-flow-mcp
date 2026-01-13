@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { type ToolMetadata, type InferSchema } from "xmcp";
-import { execSync } from "child_process";
+import {
+  executeGitCommand,
+  executeCommandSafely,
+  validateBranchName,
+  validateSafeText,
+  sanitizeErrorMessage,
+} from "../utils/security";
 
 // Define the schema for tool parameters
 export const schema = {
@@ -29,34 +35,16 @@ export const metadata: ToolMetadata = {
   },
 };
 
-// Helper function to execute commands safely (exported for testing)
-export function executeCommand(command: string): { stdout: string; success: boolean; error?: string } {
-  try {
-    const stdout = execSync(command, {
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-      cwd: process.cwd()
-    });
-    return { stdout: stdout.trim(), success: true };
-  } catch (error: any) {
-    return {
-      stdout: "",
-      success: false,
-      error: error.stderr?.toString() || error.message
-    };
-  }
-}
-
 // Helper function to get current branch
-function getCurrentBranch(): string | null {
-  const result = executeCommand("git branch --show-current");
+async function getCurrentBranch(): Promise<string | null> {
+  const result = await executeGitCommand(["branch", "--show-current"]);
   return result.success ? result.stdout : null;
 }
 
 // Helper function to detect platform (GitHub or GitLab)
-function detectPlatform(): "github" | "gitlab" | "unknown" {
+async function detectPlatform(): Promise<"github" | "gitlab" | "unknown"> {
   // Try to get remote URL
-  const result = executeCommand("git remote get-url origin");
+  const result = await executeGitCommand(["remote", "get-url", "origin"]);
   if (!result.success) {return "unknown";}
 
   const url = result.stdout.toLowerCase();
@@ -69,18 +57,18 @@ function detectPlatform(): "github" | "gitlab" | "unknown" {
 }
 
 // Helper function to check if CLI tool is available
-function isCliAvailable(cli: string): boolean {
-  const result = executeCommand(`which ${cli}`);
+async function isCliAvailable(cli: string): Promise<boolean> {
+  const result = await executeCommandSafely("which", [cli]);
   return result.success;
 }
 
 // Helper function to check authentication
-function checkAuth(platform: string): { authenticated: boolean; error?: string } {
+async function checkAuth(platform: string): Promise<{ authenticated: boolean; error?: string }> {
   let result;
   if (platform === "github") {
-    result = executeCommand("gh auth status");
+    result = await executeCommandSafely("gh", ["auth", "status"]);
   } else if (platform === "gitlab") {
-    result = executeCommand("glab auth status");
+    result = await executeCommandSafely("glab", ["auth", "status"]);
   } else {
     return { authenticated: false, error: "Unknown platform" };
   }
@@ -92,8 +80,9 @@ function checkAuth(platform: string): { authenticated: boolean; error?: string }
 }
 
 // Helper function to generate commit-based body
-function generateBodyFromCommits(branch: string): string {
-  const result = executeCommand(`git log --oneline origin/main..${branch}`);
+async function generateBodyFromCommits(branch: string): Promise<string> {
+  const validatedBranch = validateBranchName(branch);
+  const result = await executeGitCommand(["log", "--oneline", `origin/main..${validatedBranch}`]);
   if (!result.success || !result.stdout.trim()) {
     return "Auto-generated PR description";
   }
@@ -137,14 +126,20 @@ export default async function managePR({
   const warnings: string[] = [];
 
   try {
+    // Validate input
+    const validatedBranch = branch ? validateBranchName(branch) : undefined;
+    const validatedTitle = title ? validateSafeText(title, "title") : undefined;
+    const validatedBody = body ? validateSafeText(body, "body") : undefined;
+    const validatedComment = comment ? validateSafeText(comment, "comment") : undefined;
+
     // Verify we're in a git repository
-    const gitCheckResult = executeCommand("git rev-parse --git-dir");
+    const gitCheckResult = await executeGitCommand(["rev-parse", "--git-dir"]);
     if (!gitCheckResult.success) {
       throw new Error("Not in a git repository");
     }
 
     // Detect platform
-    const platform = detectPlatform();
+    const platform = await detectPlatform();
     if (platform === "unknown") {
       throw new Error("Unable to detect platform (GitHub or GitLab) from remote URL");
     }
@@ -153,12 +148,12 @@ export default async function managePR({
 
     // Check CLI availability
     const cliTool = platform === "github" ? "gh" : "glab";
-    if (!isCliAvailable(cliTool)) {
+    if (!(await isCliAvailable(cliTool))) {
       throw new Error(`${cliTool} CLI tool is not installed or not in PATH`);
     }
 
     // Check authentication
-    const authStatus = checkAuth(platform);
+    const authStatus = await checkAuth(platform);
     if (!authStatus.authenticated) {
       throw new Error(`Not authenticated with ${platform}. Run '${cliTool} auth login' first.`);
     }
@@ -166,8 +161,8 @@ export default async function managePR({
     steps.push(`Authenticated with ${platform}`);
 
     // Determine working branch
-    const currentBranch = getCurrentBranch();
-    const workingBranch = branch || currentBranch;
+    const currentBranch = await getCurrentBranch();
+    const workingBranch = validatedBranch || (currentBranch ? validateBranchName(currentBranch) : null);
 
     if (!workingBranch) {
       throw new Error("Cannot determine working branch (detached HEAD and no branch specified)");
@@ -178,13 +173,13 @@ export default async function managePR({
     // Execute action-specific logic
     switch (action) {
     case "create":
-      return await handleCreateAction(platform, workingBranch, title, body, reviewers, labels, steps, warnings);
+      return await handleCreateAction(platform, workingBranch, validatedTitle, validatedBody, reviewers, labels, steps, warnings);
 
     case "update":
-      return await handleUpdateAction(platform, prNumber, workingBranch, title, body, steps, warnings);
+      return await handleUpdateAction(platform, prNumber, workingBranch, validatedTitle, validatedBody, steps, warnings);
 
     case "review":
-      return await handleReviewAction(platform, prNumber, reviewAction, comment, steps, warnings);
+      return await handleReviewAction(platform, prNumber, reviewAction, validatedComment, steps, warnings);
 
     case "merge":
       return await handleMergeAction(platform, prNumber, mergeMethod, deleteBranchAfterMerge, steps, warnings);
@@ -196,12 +191,12 @@ export default async function managePR({
       throw new Error(`Unknown action: ${action}`);
     }
 
-  } catch (error: any) {
+  } catch (error: unknown) {
     return {
       content: [
         {
           type: "text",
-          text: `❌ Failed to ${action} PR: ${error.message}\n\n` +
+          text: `❌ Failed to ${action} PR: ${sanitizeErrorMessage(error)}\n\n` +
                 `**Steps completed:**\n${steps.map(step => `• ${step}`).join("\n")}`
         }
       ],
@@ -219,44 +214,46 @@ async function handleCreateAction(
   steps: string[],
   warnings: string[]
 ) {
+  const validatedBranch = validateBranchName(branch);
+
   // Ensure branch is pushed to remote
-  const pushResult = executeCommand(`git push -u origin ${branch}`);
+  const pushResult = await executeGitCommand(["push", "-u", "origin", validatedBranch]);
   if (pushResult.success) {
-    steps.push(`Pushed branch ${branch} to remote`);
+    steps.push(`Pushed branch ${validatedBranch} to remote`);
   } else if (!pushResult.error?.includes("up-to-date")) {
     warnings.push(`Failed to push branch: ${pushResult.error}`);
   }
 
   // Generate title if not provided
-  const prTitle = title || `Feature: ${branch.replace(/^feature\//, "").replace(/-/g, " ")}`;
+  const prTitle = title ? validateSafeText(title, "title") : `Feature: ${validatedBranch.replace(/^feature\//, "").replace(/-/g, " ")}`;
 
   // Generate body if requested or not provided
-  let prBody = body;
+  let prBody = body ? validateSafeText(body, "body") : undefined;
   if (body === "auto" || !body) {
-    prBody = generateBodyFromCommits(branch);
+    prBody = await generateBodyFromCommits(validatedBranch);
   }
 
   // Build command based on platform
-  let createCommand: string;
+  let createResult;
   if (platform === "github") {
-    createCommand = `gh pr create --title "${prTitle}" --body "${prBody}"`;
+    const ghArgs = ["pr", "create", "--title", prTitle, "--body", prBody || ""];
     if (reviewers.length > 0) {
-      createCommand += ` --reviewer ${reviewers.join(",")}`;
+      ghArgs.push("--reviewer", reviewers.join(","));
     }
     if (labels.length > 0) {
-      createCommand += ` --label ${labels.join(",")}`;
+      ghArgs.push("--label", labels.join(","));
     }
+    createResult = await executeCommandSafely("gh", ghArgs);
   } else { // gitlab
-    createCommand = `glab mr create --title "${prTitle}" --description "${prBody}"`;
+    const glabArgs = ["mr", "create", "--title", prTitle, "--description", prBody || ""];
     if (reviewers.length > 0) {
-      createCommand += ` --reviewer ${reviewers.join(",")}`;
+      glabArgs.push("--reviewer", reviewers.join(","));
     }
     if (labels.length > 0) {
-      createCommand += ` --label ${labels.join(",")}`;
+      glabArgs.push("--label", labels.join(","));
     }
+    createResult = await executeCommandSafely("glab", glabArgs);
   }
-
-  const createResult = executeCommand(createCommand);
   if (createResult.success) {
     steps.push(`Created ${platform === "github" ? "PR" : "MR"}: ${prTitle}`);
 
@@ -270,7 +267,7 @@ async function handleCreateAction(
           type: "text",
           text: `✅ Successfully created ${platform === "github" ? "Pull Request" : "Merge Request"}\n\n` +
                 `**Title:** ${prTitle}\n` +
-                `**Branch:** ${branch}\n` +
+                `**Branch:** ${validatedBranch}\n` +
                 `**URL:** ${prUrl}\n` +
                 (reviewers.length > 0 ? `**Reviewers:** ${reviewers.join(", ")}\n` : "") +
                 (labels.length > 0 ? `**Labels:** ${labels.join(", ")}\n` : "") +
@@ -300,16 +297,30 @@ async function handleUpdateAction(
   // If no PR number, try to find PR for current branch
   let actualPrNumber = prNumber;
   if (!actualPrNumber && branch) {
-    const findCommand = platform === "github"
-      ? `gh pr list --head ${branch} --json number --jq '.[0].number'`
-      : `glab mr list --source-branch ${branch} --json | jq '.[0].iid'`;
+    const validatedBranch = validateBranchName(branch);
+    let findResult;
+    if (platform === "github") {
+      findResult = await executeCommandSafely("gh", ["pr", "list", "--head", validatedBranch, "--json", "number", "--jq", ".[0].number"]);
+    } else {
+      findResult = await executeCommandSafely("glab", ["mr", "list", "--source-branch", validatedBranch, "--json"]);
+      // Parse JSON result for GitLab
+      if (findResult.success) {
+        try {
+          const json = JSON.parse(findResult.stdout);
+          if (json && json.length > 0) {
+            findResult.stdout = json[0].iid.toString();
+          }
+        } catch {
+          findResult.success = false;
+        }
+      }
+    }
 
-    const findResult = executeCommand(findCommand);
     if (findResult.success && findResult.stdout.trim()) {
       actualPrNumber = parseInt(findResult.stdout.trim());
-      steps.push(`Found ${platform === "github" ? "PR" : "MR"} #${actualPrNumber} for branch ${branch}`);
+      steps.push(`Found ${platform === "github" ? "PR" : "MR"} #${actualPrNumber} for branch ${validatedBranch}`);
     } else {
-      throw new Error(`No ${platform === "github" ? "PR" : "MR"} found for branch ${branch}`);
+      throw new Error(`No ${platform === "github" ? "PR" : "MR"} found for branch ${validatedBranch}`);
     }
   }
 
@@ -319,9 +330,10 @@ async function handleUpdateAction(
 
   // Push latest changes if branch specified
   if (branch) {
-    const pushResult = executeCommand(`git push origin ${branch}`);
+    const validatedBranch = validateBranchName(branch);
+    const pushResult = await executeGitCommand(["push", "origin", validatedBranch]);
     if (pushResult.success) {
-      steps.push(`Pushed latest changes for branch ${branch}`);
+      steps.push(`Pushed latest changes for branch ${validatedBranch}`);
     } else if (!pushResult.error?.includes("up-to-date")) {
       warnings.push(`Failed to push changes: ${pushResult.error}`);
     }
@@ -329,19 +341,32 @@ async function handleUpdateAction(
 
   // Update title/body if provided
   if (title || body) {
-    let updateCommand = platform === "github"
-      ? `gh pr edit ${actualPrNumber}`
-      : `glab mr update ${actualPrNumber}`;
-
-    if (title) {
-      updateCommand += platform === "github" ? ` --title "${title}"` : ` --title "${title}"`;
-    }
-    if (body) {
-      const actualBody = body === "auto" && branch ? generateBodyFromCommits(branch) : body;
-      updateCommand += platform === "github" ? ` --body "${actualBody}"` : ` --description "${actualBody}"`;
+    const validatedTitle = title ? validateSafeText(title, "title") : undefined;
+    let validatedBody = body ? validateSafeText(body, "body") : undefined;
+    if (body === "auto" && branch) {
+      validatedBody = await generateBodyFromCommits(validateBranchName(branch));
     }
 
-    const updateResult = executeCommand(updateCommand);
+    let updateResult;
+    if (platform === "github") {
+      const ghArgs = ["pr", "edit", actualPrNumber.toString()];
+      if (validatedTitle) {
+        ghArgs.push("--title", validatedTitle);
+      }
+      if (validatedBody) {
+        ghArgs.push("--body", validatedBody);
+      }
+      updateResult = await executeCommandSafely("gh", ghArgs);
+    } else {
+      const glabArgs = ["mr", "update", actualPrNumber.toString()];
+      if (validatedTitle) {
+        glabArgs.push("--title", validatedTitle);
+      }
+      if (validatedBody) {
+        glabArgs.push("--description", validatedBody);
+      }
+      updateResult = await executeCommandSafely("glab", glabArgs);
+    }
     if (updateResult.success) {
       steps.push(`Updated ${platform === "github" ? "PR" : "MR"} #${actualPrNumber} metadata`);
     } else {
@@ -377,27 +402,32 @@ async function handleReviewAction(
     throw new Error("Comment is required for review action");
   }
 
-  let reviewCommand: string;
+  const validatedComment = validateSafeText(comment, "comment");
+  let reviewResult;
+
   if (platform === "github") {
+    const ghArgs = ["pr", "review", prNumber.toString()];
     switch (reviewAction) {
     case "approve":
-      reviewCommand = `gh pr review ${prNumber} --approve --body "${comment}"`;
+      ghArgs.push("--approve", "--body", validatedComment);
       break;
     case "request-changes":
-      reviewCommand = `gh pr review ${prNumber} --request-changes --body "${comment}"`;
+      ghArgs.push("--request-changes", "--body", validatedComment);
       break;
     default:
-      reviewCommand = `gh pr review ${prNumber} --comment --body "${comment}"`;
+      ghArgs.push("--comment", "--body", validatedComment);
     }
+    reviewResult = await executeCommandSafely("gh", ghArgs);
   } else { // gitlab
     // GitLab CLI has different review semantics
-    reviewCommand = `glab mr note ${prNumber} --message "${comment}"`;
+    const noteResult = await executeCommandSafely("glab", ["mr", "note", prNumber.toString(), "--message", validatedComment]);
     if (reviewAction === "approve") {
-      reviewCommand += ` && glab mr approve ${prNumber}`;
+      const approveResult = await executeCommandSafely("glab", ["mr", "approve", prNumber.toString()]);
+      reviewResult = { success: noteResult.success && approveResult.success, stdout: noteResult.stdout, error: noteResult.error || approveResult.error };
+    } else {
+      reviewResult = noteResult;
     }
   }
-
-  const reviewResult = executeCommand(reviewCommand);
   if (reviewResult.success) {
     steps.push(`Submitted ${reviewAction} review for ${platform === "github" ? "PR" : "MR"} #${prNumber}`);
 
@@ -407,7 +437,7 @@ async function handleReviewAction(
           type: "text",
           text: `✅ Successfully submitted ${reviewAction} review for ${platform === "github" ? "PR" : "MR"} #${prNumber}\n\n` +
                 `**Review type:** ${reviewAction}\n` +
-                `**Comment:** ${comment}\n\n` +
+                `**Comment:** ${validatedComment}\n\n` +
                 `**Steps performed:**\n${steps.map(step => `• ${step}`).join("\n")}`
         }
       ],
@@ -429,28 +459,26 @@ async function handleMergeAction(
     throw new Error("PR number is required for merge action");
   }
 
-  let mergeCommand: string;
+  let mergeResult;
   if (platform === "github") {
-    mergeCommand = `gh pr merge ${prNumber}`;
+    const ghArgs = ["pr", "merge", prNumber.toString()];
     switch (mergeMethod) {
     case "squash":
-      mergeCommand += " --squash";
+      ghArgs.push("--squash");
       break;
     case "rebase":
-      mergeCommand += " --rebase";
+      ghArgs.push("--rebase");
       break;
     default:
-      mergeCommand += " --merge";
+      ghArgs.push("--merge");
     }
     if (deleteBranchAfterMerge) {
-      mergeCommand += " --delete-branch";
+      ghArgs.push("--delete-branch");
     }
+    mergeResult = await executeCommandSafely("gh", ghArgs);
   } else { // gitlab
-    mergeCommand = `glab mr merge ${prNumber}`;
-    // GitLab CLI has different merge options
+    mergeResult = await executeCommandSafely("glab", ["mr", "merge", prNumber.toString()]);
   }
-
-  const mergeResult = executeCommand(mergeCommand);
   if (mergeResult.success) {
     steps.push(`Merged ${platform === "github" ? "PR" : "MR"} #${prNumber} using ${mergeMethod} strategy`);
 
@@ -484,11 +512,9 @@ async function handleCloseAction(
     throw new Error("PR number is required for close action");
   }
 
-  const closeCommand = platform === "github"
-    ? `gh pr close ${prNumber}`
-    : `glab mr close ${prNumber}`;
-
-  const closeResult = executeCommand(closeCommand);
+  const closeResult = platform === "github"
+    ? await executeCommandSafely("gh", ["pr", "close", prNumber.toString()])
+    : await executeCommandSafely("glab", ["mr", "close", prNumber.toString()]);
   if (closeResult.success) {
     steps.push(`Closed ${platform === "github" ? "PR" : "MR"} #${prNumber}`);
 

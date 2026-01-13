@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { type ToolMetadata, type InferSchema } from "xmcp";
-import { execSync } from "child_process";
+import {
+  executeGitCommand,
+  executeCommandSafely,
+  validateFilePath,
+  sanitizeErrorMessage,
+} from "../utils/security";
 import { readFileSync, writeFileSync } from "fs";
 
 // Define the schema for tool parameters
@@ -25,48 +30,42 @@ export const metadata: ToolMetadata = {
   },
 };
 
-// Helper function to execute commands safely
-function executeCommand(command: string): { stdout: string; success: boolean; error?: string } {
-  try {
-    const stdout = execSync(command, {
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-      cwd: process.cwd()
-    });
-    return { stdout: stdout.trim(), success: true };
-  } catch (error: any) {
-    return {
-      stdout: "",
-      success: false,
-      error: error.stderr?.toString() || error.message
-    };
-  }
-}
-
 // Helper function to check if we're in a merge/rebase state
-function getConflictState(): { inMerge: boolean; inRebase: boolean; inCherryPick: boolean } {
-  const mergeHead = executeCommand("test -f .git/MERGE_HEAD").success;
-  const rebaseApply = executeCommand("test -d .git/rebase-apply").success;
-  const rebaseMerge = executeCommand("test -d .git/rebase-merge").success;
-  const cherryPickHead = executeCommand("test -f .git/CHERRY_PICK_HEAD").success;
+async function getConflictState(): Promise<{ inMerge: boolean; inRebase: boolean; inCherryPick: boolean }> {
+  const mergeHeadResult = await executeCommandSafely("test", ["-f", ".git/MERGE_HEAD"]);
+  const rebaseApplyResult = await executeCommandSafely("test", ["-d", ".git/rebase-apply"]);
+  const rebaseMergeResult = await executeCommandSafely("test", ["-d", ".git/rebase-merge"]);
+  const cherryPickHeadResult = await executeCommandSafely("test", ["-f", ".git/CHERRY_PICK_HEAD"]);
 
   return {
-    inMerge: mergeHead,
-    inRebase: rebaseApply || rebaseMerge,
-    inCherryPick: cherryPickHead
+    inMerge: mergeHeadResult.success,
+    inRebase: rebaseApplyResult.success || rebaseMergeResult.success,
+    inCherryPick: cherryPickHeadResult.success
   };
 }
 
 // Helper function to get conflicted files
-function getConflictedFiles(): string[] {
-  const result = executeCommand("git diff --name-only --diff-filter=U");
-  return result.success && result.stdout.trim()
-    ? result.stdout.split("\n").filter(f => f.trim())
-    : [];
+async function getConflictedFiles(): Promise<string[]> {
+  const result = await executeGitCommand(["diff", "--name-only", "--diff-filter=U"]);
+  if (!result.success || !result.stdout.trim()) {
+    return [];
+  }
+
+  // Validate all file paths
+  const files: string[] = [];
+  for (const file of result.stdout.split("\n").filter(f => f.trim())) {
+    try {
+      await validateFilePath(file);
+      files.push(file);
+    } catch {
+      // Skip invalid paths
+    }
+  }
+  return files;
 }
 
 // Helper function to analyze conflict markers in a file
-function analyzeFileConflicts(filePath: string): {
+async function analyzeFileConflicts(filePath: string): Promise<{
   conflictBlocks: Array<{
     start: number;
     end: number;
@@ -74,9 +73,11 @@ function analyzeFileConflicts(filePath: string): {
     theirsContent: string;
   }>;
   totalConflicts: number;
-} {
+}> {
   try {
-    const content = readFileSync(filePath, "utf8");
+    // Validate path before reading
+    const validatedPath = await validateFilePath(filePath);
+    const content = readFileSync(validatedPath, "utf8");
     const lines = content.split("\n");
     const conflicts: Array<{
       start: number;
@@ -132,14 +133,16 @@ function analyzeFileConflicts(filePath: string): {
 }
 
 // Helper function to apply smart resolution
-function applySmartResolution(filePath: string, conflicts: Array<{
+async function applySmartResolution(filePath: string, conflicts: Array<{
   start: number;
   end: number;
   oursContent: string;
   theirsContent: string;
-}>): { resolved: number; strategy: string[] } {
+}>): Promise<{ resolved: number; strategy: string[] }> {
   try {
-    const content = readFileSync(filePath, "utf8");
+    // Validate path before reading
+    const validatedPath = await validateFilePath(filePath);
+    const content = readFileSync(validatedPath, "utf8");
     const lines = content.split("\n");
     let resolvedCount = 0;
     const strategies: string[] = [];
@@ -194,12 +197,13 @@ function applySmartResolution(filePath: string, conflicts: Array<{
     }
 
     if (resolvedCount > 0) {
-      writeFileSync(filePath, lines.join("\n"));
+      const validatedPath = await validateFilePath(filePath);
+      writeFileSync(validatedPath, lines.join("\n"));
     }
 
     return { resolved: resolvedCount, strategy: strategies };
   } catch (error) {
-    return { resolved: 0, strategy: [`Error processing ${filePath}: ${error}`] };
+    return { resolved: 0, strategy: [`Error processing ${filePath}: ${sanitizeErrorMessage(error)}`] };
   }
 }
 
@@ -248,8 +252,18 @@ export default async function resolveConflicts({
   const warnings: string[] = [];
 
   try {
+    // Validate file paths if provided
+    const validatedFiles: string[] = [];
+    for (const file of files) {
+      try {
+        validatedFiles.push(await validateFilePath(file));
+      } catch (error) {
+        warnings.push(`Invalid file path skipped: ${file}`);
+      }
+    }
+
     // Verify we're in a git repository
-    const gitCheckResult = executeCommand("git rev-parse --git-dir");
+    const gitCheckResult = await executeGitCommand(["rev-parse", "--git-dir"]);
     if (!gitCheckResult.success) {
       throw new Error("Not in a git repository");
     }
@@ -260,13 +274,13 @@ export default async function resolveConflicts({
       return await handleStatus(steps, warnings);
 
     case "analyze":
-      return await handleAnalyze(files, steps, warnings);
+      return await handleAnalyze(validatedFiles.length > 0 ? validatedFiles : files, steps, warnings);
 
     case "auto-resolve":
-      return await handleAutoResolve(strategy, files, backupChanges, continueOperation, previewOnly, steps, warnings);
+      return await handleAutoResolve(strategy, validatedFiles.length > 0 ? validatedFiles : files, backupChanges, continueOperation, previewOnly, steps, warnings);
 
     case "manual-assist":
-      return await handleManualAssist(files, steps, warnings);
+      return await handleManualAssist(validatedFiles.length > 0 ? validatedFiles : files, steps, warnings);
 
     case "abort":
       return await handleAbort(steps, warnings);
@@ -275,12 +289,12 @@ export default async function resolveConflicts({
       throw new Error(`Unknown action: ${action}`);
     }
 
-  } catch (error: any) {
+  } catch (error: unknown) {
     return {
       content: [
         {
           type: "text",
-          text: `❌ Failed to ${action} conflicts: ${error.message}\n\n` +
+          text: `❌ Failed to ${action} conflicts: ${sanitizeErrorMessage(error)}\n\n` +
                 `**Steps completed:**\n${steps.map(step => `• ${step}`).join("\n")}`
         }
       ],
@@ -310,7 +324,7 @@ async function handleStatus(steps: string[], warnings: string[]) {
     statusText += `**Conflicted files:** ${conflictedFiles.length}\n\n`;
 
     for (const file of conflictedFiles) {
-      const analysis = analyzeFileConflicts(file);
+      const analysis = await analyzeFileConflicts(file);
       statusText += `• **${file}**: ${analysis.totalConflicts} conflict blocks\n`;
     }
   } else {
@@ -332,7 +346,7 @@ async function handleAnalyze(
   steps: string[],
   warnings: string[]
 ) {
-  const conflictedFiles = targetFiles.length > 0 ? targetFiles : getConflictedFiles();
+  const conflictedFiles = targetFiles.length > 0 ? targetFiles : await getConflictedFiles();
 
   if (conflictedFiles.length === 0) {
     return {
@@ -351,7 +365,7 @@ async function handleAnalyze(
   let totalConflicts = 0;
 
   for (const file of conflictedFiles) {
-    const analysis = analyzeFileConflicts(file);
+    const analysis = await analyzeFileConflicts(file);
     totalConflicts += analysis.totalConflicts;
 
     analysisText += `**${file}**\n`;
@@ -406,7 +420,7 @@ async function handleAutoResolve(
   steps: string[],
   warnings: string[]
 ) {
-  const conflictedFiles = targetFiles.length > 0 ? targetFiles : getConflictedFiles();
+  const conflictedFiles = targetFiles.length > 0 ? targetFiles : await getConflictedFiles();
 
   if (conflictedFiles.length === 0) {
     return {
@@ -427,7 +441,7 @@ async function handleAutoResolve(
 
   // Create backup if requested
   if (backupChanges && !previewOnly) {
-    const backupResult = executeCommand("git stash push -m 'Backup before conflict resolution'");
+    const backupResult = await executeGitCommand(["stash", "push", "-m", "Backup before conflict resolution"]);
     if (backupResult.success) {
       steps.push("Created backup of current changes");
     } else {
@@ -444,7 +458,8 @@ async function handleAutoResolve(
     switch (strategy) {
     case "ours":
       if (!previewOnly) {
-        const result = executeCommand(`git checkout --ours "${file}"`);
+        const validatedFile = await validateFilePath(file);
+        const result = await executeGitCommand(["checkout", "--ours", validatedFile]);
         resolveResult = result.success
           ? { resolved: 1, strategy: ["Chose ours for entire file"] }
           : { resolved: 0, strategy: [`Failed: ${result.error}`] };
@@ -455,7 +470,8 @@ async function handleAutoResolve(
 
     case "theirs":
       if (!previewOnly) {
-        const result = executeCommand(`git checkout --theirs "${file}"`);
+        const validatedFile = await validateFilePath(file);
+        const result = await executeGitCommand(["checkout", "--theirs", validatedFile]);
         resolveResult = result.success
           ? { resolved: 1, strategy: ["Chose theirs for entire file"] }
           : { resolved: 0, strategy: [`Failed: ${result.error}`] };
@@ -465,9 +481,9 @@ async function handleAutoResolve(
       break;
 
     case "smart":
-      const analysis = analyzeFileConflicts(file);
+      const analysis = await analyzeFileConflicts(file);
       if (!previewOnly) {
-        resolveResult = applySmartResolution(file, analysis.conflictBlocks);
+        resolveResult = await applySmartResolution(file, analysis.conflictBlocks);
       } else {
         // Preview what would be resolved
         const strategies = [];
@@ -495,7 +511,8 @@ async function handleAutoResolve(
 
       if (!previewOnly) {
         // Stage the resolved file
-        const stageResult = executeCommand(`git add "${file}"`);
+        const validatedFile = await validateFilePath(file);
+        const stageResult = await executeGitCommand(["add", validatedFile]);
         if (stageResult.success) {
           steps.push(`✅ Resolved and staged ${file}`);
         } else {
@@ -513,24 +530,24 @@ async function handleAutoResolve(
 
   // Continue operation if requested and all conflicts resolved
   if (continueOperation && totalResolved === conflictedFiles.length && !previewOnly) {
-    const state = getConflictState();
+    const state = await getConflictState();
 
     if (state.inRebase) {
-      const continueResult = executeCommand("git rebase --continue");
+      const continueResult = await executeGitCommand(["rebase", "--continue"]);
       if (continueResult.success) {
         steps.push("✅ Continued rebase operation");
       } else {
         warnings.push(`Failed to continue rebase: ${continueResult.error}`);
       }
     } else if (state.inMerge) {
-      const commitResult = executeCommand("git commit --no-edit");
+      const commitResult = await executeGitCommand(["commit", "--no-edit"]);
       if (commitResult.success) {
         steps.push("✅ Completed merge operation");
       } else {
         warnings.push(`Failed to complete merge: ${commitResult.error}`);
       }
     } else if (state.inCherryPick) {
-      const continueResult = executeCommand("git cherry-pick --continue");
+      const continueResult = await executeGitCommand(["cherry-pick", "--continue"]);
       if (continueResult.success) {
         steps.push("✅ Continued cherry-pick operation");
       } else {
@@ -562,7 +579,7 @@ async function handleManualAssist(
   steps: string[],
   warnings: string[]
 ) {
-  const conflictedFiles = targetFiles.length > 0 ? targetFiles : getConflictedFiles();
+  const conflictedFiles = targetFiles.length > 0 ? targetFiles : await getConflictedFiles();
 
   if (conflictedFiles.length === 0) {
     return {
@@ -580,7 +597,7 @@ async function handleManualAssist(
   let assistText = "🛠️ **Manual Resolution Assistance**\n\n";
 
   for (const file of conflictedFiles) {
-    const analysis = analyzeFileConflicts(file);
+    const analysis = await analyzeFileConflicts(file);
 
     assistText += `**${file}** (${analysis.totalConflicts} conflicts)\n`;
     assistText += "```bash\n";
@@ -615,7 +632,7 @@ async function handleManualAssist(
     assistText += "\n";
   }
 
-  const state = getConflictState();
+  const state = await getConflictState();
   assistText += "**After resolving all conflicts:**\n";
 
   if (state.inRebase) {
@@ -637,7 +654,7 @@ async function handleManualAssist(
 }
 
 async function handleAbort(steps: string[], warnings: string[]) {
-  const state = getConflictState();
+  const state = await getConflictState();
 
   if (!state.inMerge && !state.inRebase && !state.inCherryPick) {
     return {
@@ -652,34 +669,31 @@ async function handleAbort(steps: string[], warnings: string[]) {
 
   steps.push("Aborting current operation");
 
-  let abortCommand = "";
+  let result;
   if (state.inRebase) {
-    abortCommand = "git rebase --abort";
+    result = await executeGitCommand(["rebase", "--abort"]);
   } else if (state.inMerge) {
-    abortCommand = "git merge --abort";
+    result = await executeGitCommand(["merge", "--abort"]);
   } else if (state.inCherryPick) {
-    abortCommand = "git cherry-pick --abort";
+    result = await executeGitCommand(["cherry-pick", "--abort"]);
+  } else {
+    throw new Error("Could not determine appropriate abort command");
   }
 
-  if (abortCommand) {
-    const result = executeCommand(abortCommand);
-    if (result.success) {
-      steps.push("✅ Successfully aborted operation");
+  if (result.success) {
+    steps.push("✅ Successfully aborted operation");
 
-      return {
-        content: [
-          {
-            type: "text",
-            text: "✅ **Operation Aborted**\n\n" +
-                  "Repository has been restored to the state before the operation.\n\n" +
-                  `**Steps performed:**\n${steps.map(step => `• ${step}`).join("\n")}`
-          }
-        ],
-      };
-    } else {
-      throw new Error(`Failed to abort operation: ${result.error}`);
-    }
+    return {
+      content: [
+        {
+          type: "text",
+          text: "✅ **Operation Aborted**\n\n" +
+                "Repository has been restored to the state before the operation.\n\n" +
+                `**Steps performed:**\n${steps.map(step => `• ${step}`).join("\n")}`
+        }
+      ],
+    };
+  } else {
+    throw new Error(`Failed to abort operation: ${result.error}`);
   }
-
-  throw new Error("Could not determine appropriate abort command");
 }

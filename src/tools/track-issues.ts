@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { type ToolMetadata, type InferSchema } from "xmcp";
-import { execSync } from "child_process";
+import {
+  executeGitCommand,
+  executeCommandSafely,
+  validateBranchName,
+  validateSafeText,
+  sanitizeErrorMessage
+} from "../utils/security";
 
 // Define the schema for tool parameters
 export const schema = {
@@ -11,10 +17,10 @@ export const schema = {
   transition: z.string().optional().describe("Transition to apply (e.g., 'In Progress', 'Done')"),
   title: z.string().optional().describe("Issue title (for create action)"),
   description: z.string().optional().describe("Issue description (for create action)"),
-  issueType: z.string().optional().describe("Issue type (Story, Bug, Task)"),
+  issueType: z.string().optional().describe("Issue type (Story, Bug, Task)").default("Task"),
   assignee: z.string().optional().describe("User to assign the issue to"),
-  labels: z.array(z.string()).optional().describe("Labels to apply to the issue"),
-  autoDetect: z.boolean().optional().describe("Auto-detect issue from branch name")
+  labels: z.array(z.string()).optional().describe("Labels to apply to the issue").default([]),
+  autoDetect: z.boolean().optional().describe("Auto-detect issue from branch name").default(true)
 };
 
 // Define tool metadata
@@ -29,33 +35,15 @@ export const metadata: ToolMetadata = {
   },
 };
 
-// Helper function to execute commands safely
-function executeCommand(command: string): { stdout: string; success: boolean; error?: string } {
-  try {
-    const stdout = execSync(command, {
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-      cwd: process.cwd()
-    });
-    return { stdout: stdout.trim(), success: true };
-  } catch (error: any) {
-    return {
-      stdout: "",
-      success: false,
-      error: error.stderr?.toString() || error.message
-    };
-  }
-}
-
 // Helper function to get current branch
-function getCurrentBranch(): string | null {
-  const result = executeCommand("git branch --show-current");
+async function getCurrentBranch(): Promise<string | null> {
+  const result = await executeGitCommand(["branch", "--show-current"]);
   return result.success ? result.stdout : null;
 }
 
 // Helper function to detect issue from branch name
-function detectIssueFromBranch(branchName?: string): string | null {
-  const branch = branchName || getCurrentBranch();
+async function detectIssueFromBranch(branchName?: string): Promise<string | null> {
+  const branch = branchName || await getCurrentBranch();
   if (!branch) {return null;}
 
   // Common patterns: JIRA-123, feature/JIRA-123, #123, issue-123
@@ -76,19 +64,19 @@ function detectIssueFromBranch(branchName?: string): string | null {
 }
 
 // Helper function to detect platform
-function detectIssuePlatform(): "jira" | "github" | "gitlab" | "unknown" {
+async function detectIssuePlatform(): Promise<"jira" | "github" | "gitlab" | "unknown"> {
   // Check for JIRA CLI
-  if (isCommandAvailable("jira")) {
+  if (await isCommandAvailable("jira")) {
     return "jira";
   }
 
   // Check git remote for GitHub/GitLab
-  const remoteResult = executeCommand("git remote get-url origin");
+  const remoteResult = await executeGitCommand(["remote", "get-url", "origin"]);
   if (remoteResult.success) {
     const url = remoteResult.stdout.toLowerCase();
-    if (url.includes("github.com") && isCommandAvailable("gh")) {
+    if (url.includes("github.com") && await isCommandAvailable("gh")) {
       return "github";
-    } else if (url.includes("gitlab.com") && isCommandAvailable("glab")) {
+    } else if (url.includes("gitlab.com") && await isCommandAvailable("glab")) {
       return "gitlab";
     }
   }
@@ -97,8 +85,8 @@ function detectIssuePlatform(): "jira" | "github" | "gitlab" | "unknown" {
 }
 
 // Helper function to check command availability
-function isCommandAvailable(command: string): boolean {
-  const result = executeCommand(`which ${command}`);
+async function isCommandAvailable(command: string): Promise<boolean> {
+  const result = await executeCommandSafely("which", [command]);
   return result.success;
 }
 
@@ -120,17 +108,43 @@ export default async function trackIssues({
   const warnings: string[] = [];
 
   try {
+    // Validate inputs
+    if (branchName) {
+      validateBranchName(branchName);
+    }
+    if (comment) {
+      validateSafeText(comment, "comment");
+    }
+    if (title) {
+      validateSafeText(title, "title");
+    }
+    if (description) {
+      validateSafeText(description, "description");
+    }
+    if (transition) {
+      validateSafeText(transition, "transition");
+    }
+    if (issueKey) {
+      validateSafeText(issueKey, "issueKey");
+    }
+    if (issueType) {
+      validateSafeText(issueType, "issueType");
+    }
+    if (assignee) {
+      validateSafeText(assignee, "assignee");
+    }
+
     // Auto-detect issue from branch if requested
     let actualIssueKey = issueKey;
     if (autoDetect && !actualIssueKey) {
-      actualIssueKey = detectIssueFromBranch(branchName);
+      actualIssueKey = await detectIssueFromBranch(branchName);
       if (actualIssueKey) {
         steps.push(`Auto-detected issue: ${actualIssueKey}`);
       }
     }
 
     // Detect platform
-    const platform = detectIssuePlatform();
+    const platform = await detectIssuePlatform();
     if (platform === "unknown" && action !== "link") {
       throw new Error("Unable to detect issue tracking platform. Install jira, gh, or glab CLI");
     }
@@ -158,12 +172,12 @@ export default async function trackIssues({
       throw new Error(`Unknown action: ${action}`);
     }
 
-  } catch (error: any) {
+  } catch (error: unknown) {
     return {
       content: [
         {
           type: "text",
-          text: `❌ Failed to ${action} issue: ${error.message}\n\n` +
+          text: `❌ Failed to ${action} issue: ${sanitizeErrorMessage(error)}\n\n` +
                 `**Steps completed:**\n${steps.map(step => `• ${step}`).join("\n")}`
         }
       ],
@@ -181,22 +195,22 @@ async function handleFetchAction(
     throw new Error("Issue key is required for fetch action");
   }
 
-  let fetchCommand: string;
+  let result: { stdout: string; success: boolean; error?: string };
+
   switch (platform) {
   case "jira":
-    fetchCommand = `jira issue view ${issueKey}`;
+    result = await executeCommandSafely("jira", ["issue", "view", issueKey]);
     break;
   case "github":
-    fetchCommand = `gh issue view ${issueKey}`;
+    result = await executeCommandSafely("gh", ["issue", "view", issueKey]);
     break;
   case "gitlab":
-    fetchCommand = `glab issue view ${issueKey}`;
+    result = await executeCommandSafely("glab", ["issue", "view", issueKey]);
     break;
   default:
     throw new Error(`Unsupported platform for fetch: ${platform}`);
   }
 
-  const result = executeCommand(fetchCommand);
   if (result.success) {
     steps.push(`Fetched issue details for ${issueKey}`);
 
@@ -240,17 +254,18 @@ async function handleTransitionAction(
     throw new Error("Transition is required for transition action");
   }
 
-  let transitionCommand: string;
+  let result: { stdout: string; success: boolean; error?: string };
+
   switch (platform) {
   case "jira":
-    transitionCommand = `jira issue move ${issueKey} "${transition}"`;
+    result = await executeCommandSafely("jira", ["issue", "move", issueKey, transition]);
     break;
   case "github":
     // GitHub doesn't have transitions, but we can close/reopen
     if (transition.toLowerCase() === "done" || transition.toLowerCase() === "closed") {
-      transitionCommand = `gh issue close ${issueKey}`;
+      result = await executeCommandSafely("gh", ["issue", "close", issueKey]);
     } else if (transition.toLowerCase() === "open") {
-      transitionCommand = `gh issue reopen ${issueKey}`;
+      result = await executeCommandSafely("gh", ["issue", "reopen", issueKey]);
     } else {
       warnings.push(`GitHub doesn't support transition "${transition}". Only close/reopen available.`);
       return {
@@ -269,7 +284,6 @@ async function handleTransitionAction(
     throw new Error(`Unsupported platform for transition: ${platform}`);
   }
 
-  const result = executeCommand(transitionCommand);
   if (result.success) {
     steps.push(`Transitioned ${issueKey} to "${transition}"`);
 
@@ -302,22 +316,22 @@ async function handleCommentAction(
     throw new Error("Comment is required for comment action");
   }
 
-  let commentCommand: string;
+  let result: { stdout: string; success: boolean; error?: string };
+
   switch (platform) {
   case "jira":
-    commentCommand = `jira issue comment add ${issueKey} -m "${comment}"`;
+    result = await executeCommandSafely("jira", ["issue", "comment", "add", issueKey, "-m", comment]);
     break;
   case "github":
-    commentCommand = `gh issue comment ${issueKey} --body "${comment}"`;
+    result = await executeCommandSafely("gh", ["issue", "comment", issueKey, "--body", comment]);
     break;
   case "gitlab":
-    commentCommand = `glab issue note ${issueKey} --message "${comment}"`;
+    result = await executeCommandSafely("glab", ["issue", "note", issueKey, "--message", comment]);
     break;
   default:
     throw new Error(`Unsupported platform for comment: ${platform}`);
   }
 
-  const result = executeCommand(commentCommand);
   if (result.success) {
     steps.push(`Added comment to ${issueKey}`);
 
@@ -342,18 +356,18 @@ async function handleLinkAction(
   steps: string[],
   warnings: string[]
 ) {
-  const branch = branchName || getCurrentBranch();
+  const branch = branchName || await getCurrentBranch();
   if (!branch) {
     throw new Error("Cannot determine branch to link");
   }
 
-  const issue = issueKey || detectIssueFromBranch(branch);
+  const issue = issueKey || await detectIssueFromBranch(branch);
   if (!issue) {
     throw new Error("Cannot determine issue to link. Provide issueKey or use a branch with issue reference");
   }
 
   // Add to git notes for future reference
-  const noteResult = executeCommand(`git notes add -m "Linked to issue: ${issue}"`);
+  const noteResult = await executeGitCommand(["notes", "add", "-m", `Linked to issue: ${issue}`]);
   if (noteResult.success) {
     steps.push(`Linked branch ${branch} to issue ${issue} via git notes`);
   } else {
@@ -390,46 +404,49 @@ async function handleCreateAction(
     throw new Error("Title is required for create action");
   }
 
-  let createCommand: string;
+  let result: { stdout: string; success: boolean; error?: string };
+
   switch (platform) {
   case "jira":
-    createCommand = `jira issue create -t "${issueType}" -s "${title}"`;
+    const jiraArgs = ["issue", "create", "-t", issueType, "-s", title];
     if (description) {
-      createCommand += ` -b "${description}"`;
+      jiraArgs.push("-b", description);
     }
     if (assignee) {
-      createCommand += ` -a "${assignee}"`;
+      jiraArgs.push("-a", assignee);
     }
+    result = await executeCommandSafely("jira", jiraArgs);
     break;
   case "github":
-    createCommand = `gh issue create --title "${title}"`;
+    const githubArgs = ["issue", "create", "--title", title];
     if (description) {
-      createCommand += ` --body "${description}"`;
+      githubArgs.push("--body", description);
     }
     if (assignee) {
-      createCommand += ` --assignee "${assignee}"`;
+      githubArgs.push("--assignee", assignee);
     }
     if (labels.length > 0) {
-      createCommand += ` --label ${labels.join(",")}`;
+      githubArgs.push("--label", labels.join(","));
     }
+    result = await executeCommandSafely("gh", githubArgs);
     break;
   case "gitlab":
-    createCommand = `glab issue create --title "${title}"`;
+    const gitlabArgs = ["issue", "create", "--title", title];
     if (description) {
-      createCommand += ` --description "${description}"`;
+      gitlabArgs.push("--description", description);
     }
     if (assignee) {
-      createCommand += ` --assignee "${assignee}"`;
+      gitlabArgs.push("--assignee", assignee);
     }
     if (labels.length > 0) {
-      createCommand += ` --label ${labels.join(",")}`;
+      gitlabArgs.push("--label", labels.join(","));
     }
+    result = await executeCommandSafely("glab", gitlabArgs);
     break;
   default:
     throw new Error(`Unsupported platform for create: ${platform}`);
   }
 
-  const result = executeCommand(createCommand);
   if (result.success) {
     steps.push(`Created new ${issueType.toLowerCase()}: ${title}`);
 

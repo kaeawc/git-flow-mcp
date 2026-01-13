@@ -1,0 +1,173 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "presets": {
+    "security-review": {
+      "name": "Security Review",
+      "description": "Focus on security analysis and code review",
+      "model": "meta-llama/llama-3.3-70b-instruct:free",
+      "mcp": ["git-flow", "design-patterns", "spotlight", "knip"],
+      "systemPrompt": "You are a security expert reviewing git-flow-mcp codebase. Focus on identifying vulnerabilities, secure coding patterns, and validating fixes. Use the MCP tools available for comprehensive analysis."
+    },
+    "development": {
+      "name": "Local Development",
+      "description": "Full development workflow with all tools",
+      "model": "mistralai/devstral-2512:free",
+      "mcp": ["git-flow", "neo4j-memory", "taskmanager", "knip", "zen", "spotlight", "design-patterns"],
+      "systemPrompt": "You are a developer working on git-flow-mcp. Use git-flow for operations, taskmanager for planning, knip for cleanup, and other tools as needed."
+    }
+  },
+  "provider": {
+    "openrouter": {
+      "models": {
+        "xiaomi/mimo-v2-flash:free": {
+          "name": "Xiaomi MiMo V2 (Free)",
+          "tool_call": true
+        },
+        "google/gemini-2.0-flash-exp:free": {
+          "name": "Gemini 2.0 Flash (Free)",
+          "tool_call": true
+        },
+        "mistralai/devstral-2512:free": {
+          "name": "Mistral DevStral 2512 (Free)",
+          "tool_call": true
+        },
+        "arcee-ai/trinity-mini:free": {
+          "name": "Arcee AI: Trinity Mini (Free)",
+          "tool_call": true
+        },
+        "tngtech/tng-r1t-chimera:free": {
+          "name": "TNG Tech: TNG R1T Chimera (Free)",
+          "tool_call": true
+        },
+        "nvidia/nemotron-nano-12b-v2-vl:free": {
+          "name": "NVIDIA: Nemotron Nano 12B 2 VL (free)",
+          "tool_call": true
+        },
+        "openai/gpt-oss-20b:free": {
+          "name": "OpenAI: gpt-oss-20b (Free)",
+          "tool_call": true
+        },
+        "openai/gpt-oss-120b:free": {
+          "name": "OpenAI: gpt-oss-120b (Free)",
+          "tool_call": true
+        },
+        "google/gemma-3-27b-it:free": {
+          "name": "Google: Gemma 3 27B (Free)",
+          "tool_call": true
+        },
+        "meta-llama/llama-3.3-70b-instruct:free": {
+          "name": "Meta: Llama 3.3 70B Instruct (Free)",
+          "tool_call": true
+        },
+        "mistralai/mistral-small-3.1-24b-instruct:free": {
+          "name": "Mistral: Mistral Small 3.1 24B (Free)",
+          "tool_call": true
+        },
+        "mistralai/mistral-7b-instruct:free": {
+          "name": "Mistral: Mistral 7B Instruct (Free)",
+          "tool_call": true
+        },
+        "nvidia/nemotron-nano-9b-v2:free": {
+          "name": "NVIDIA: Nemotron Nano 9B V2 (Free)",
+          "tool_call": true
+        },
+        "nvidia/nemotron-3-nano-30b-a3b:free": {
+          "name": "NVIDIA: Nemotron 3 Nano 30B A3B (Free)",
+          "tool_call": true
+        },
+        "qwen/qwen3-4b:free": {
+          "name": "Qwen: Qwen3 4B (Free)",
+          "tool_call": true
+        },
+        "qwen/qwen3-coder:free": {
+          "name": "Qwen: Qwen3 Coder 480B A35B (Free)",
+          "tool_call": true
+        },
+        "z-ai/glm-4.5-air:free": {
+          "name": "Z.AI: GLM 4.5 Air (Free)",
+          "tool_call": true
+        },
+        "mistralai/mistral-nemo": {
+          "name": "Mistral: Mistral Nemo ($0.02/$0.04 per 1M tokens)",
+          "tool_call": true
+        },
+        "openai/gpt-oss-20b": {
+          "name": "OpenAI: gpt-oss-20b ($0.02/$0.10 per 1M tokens)",
+          "tool_call": true
+        },
+        "meta-llama/llama-3.1-8b-instruct": {
+          "name": "Meta: Llama 3.1 8B Instruct ($0.02/$0.05 per 1M tokens)",
+          "tool_call": true
+        },
+        "mistralai/mistral-7b-instruct": {
+          "name": "Mistral: Mistral 7B Instruct ($0.028/$0.054 per 1M tokens)",
+          "tool_call": true
+        },
+        "mistralai/ministral-3b-2512": {
+          "name": "Mistral: Ministral 3B 2512 ($0.10/$0.10 per 1M tokens)",
+          "tool_call": true
+        },
+        "nvidia/nemotron-nano-9b-v2": {
+          "name": "NVIDIA: Nemotron Nano 9B V2 ($0.04/$0.16 per 1M tokens)",
+          "tool_call": true
+        },
+        "qwen/qwen3-8b": {
+          "name": "Qwen: Qwen3 8B ($0.035/$0.138 per 1M tokens)",
+          "tool_call": true
+        },
+        "qwen/qwen-turbo": {
+          "name": "Qwen: Qwen Turbo ($0.05/$0.20 per 1M tokens)",
+          "tool_call": true
+        },
+        "arcee-ai/trinity-mini": {
+          "name": "Arcee AI: Trinity Mini ($0.045/$0.15 per 1M tokens)",
+          "tool_call": true
+        }
+      }
+    }
+  },
+  "mcp": {
+    "git-flow": {
+      "type": "local",
+      "command": ["node", "/home/einar/Documentos/git-flow-mcp/dist/http.js"],
+      "enabled": true,
+      "description": "Git workflow operations - local build with security fixes"
+    },
+    "design-patterns": {
+      "type": "local",
+      "command": ["node", "/home/einar/Documentos/design_patterns_mcp/dist/src/mcp-server.js"],
+      "enabled": true
+    },
+    "neo4j-memory": {
+      "type": "local",
+      "command": ["npx", "@knowall-ai/mcp-neo4j-agent-memory"],
+      "enabled": true,
+      "environment": {
+        "NEO4J_URI": "bolt://localhost:7687",
+        "NEO4J_USERNAME": "neo4j",
+        "NEO4J_PASSWORD": "bolinhodechocolate123",
+        "NEO4J_DATABASE": "neo4j"
+      }
+    },
+    "taskmanager": {
+      "type": "local",
+      "command": ["npx", "-y", "@kazuph/mcp-taskmanager"],
+      "enabled": true
+    },
+    "knip": {
+      "type": "local",
+      "command": ["node", "/home/einar/Documentos/knip-mcp-server/build/index.js"],
+      "enabled": true
+    },
+    "zen": {
+      "type": "local",
+      "command": ["/home/einar/Documentos/zen-mcp-server/.zen_venv/bin/python", "/home/einar/Documentos/zen-mcp-server/server.py"],
+      "enabled": true
+    },
+    "spotlight": {
+      "type": "local",
+      "command": ["npx", "-y", "--prefer-online", "@spotlightjs/spotlight@latest", "mcp"],
+      "enabled": true
+    }
+  }
+}
