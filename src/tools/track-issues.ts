@@ -1,11 +1,11 @@
 import { z } from "zod";
 import { type ToolMetadata, type InferSchema } from "xmcp";
-import { 
-  executeGitCommand, 
+import {
+  executeGitCommand,
   executeCommandSafely,
-  validateBranchName, 
+  validateBranchName,
   validateSafeText,
-  sanitizeErrorMessage 
+  sanitizeErrorMessage
 } from "../utils/security";
 
 // Define the schema for tool parameters
@@ -196,7 +196,7 @@ async function handleFetchAction(
   }
 
   let result: { stdout: string; success: boolean; error?: string };
-  
+
   switch (platform) {
   case "jira":
     result = await executeCommandSafely("jira", ["issue", "view", issueKey]);
@@ -255,7 +255,7 @@ async function handleTransitionAction(
   }
 
   let result: { stdout: string; success: boolean; error?: string };
-  
+
   switch (platform) {
   case "jira":
     result = await executeCommandSafely("jira", ["issue", "move", issueKey, transition]);
@@ -317,7 +317,7 @@ async function handleCommentAction(
   }
 
   let result: { stdout: string; success: boolean; error?: string };
-  
+
   switch (platform) {
   case "jira":
     result = await executeCommandSafely("jira", ["issue", "comment", "add", issueKey, "-m", comment]);
@@ -405,7 +405,7 @@ async function handleCreateAction(
   }
 
   let result: { stdout: string; success: boolean; error?: string };
-  
+
   switch (platform) {
   case "jira":
     const jiraArgs = ["issue", "create", "-t", issueType, "-s", title];

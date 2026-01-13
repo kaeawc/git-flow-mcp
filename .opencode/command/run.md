@@ -32,6 +32,7 @@ argument-hint: [descrição da tarefa]
 ### 4. Implementação
 - Siga arquitetura. Consulte `design-patterns` (problemas + exemplos)
 - Seja cauteloso p/ não prejudicar ou danificar outras partes e funcionalidades do projeto/sistema que podem ser impactadas pela implementação conduzida
+- **Use `git-flow` para gerenciar branches e commits**: `start-work`, `complete-feature`, `hotfix`, etc.
 - Aplique SOLID, tipos estritos, validações
 - Sanitização: dead code, unused imports. Consulte `knip`
 - **Segurança em CADA linha**
@@ -45,6 +46,7 @@ argument-hint: [descrição da tarefa]
         1.1.3. Alta coesão e baixo acoplamento
         1.1.4. Design Patterns (Padrões de Projeto) - `design-patterns`
         1.1.5. Melhores práticas e bons exemplos 
+        1.1.6. **Segurança**: Teste com inputs maliciosos (CWE-78, CWE-22) usando `git-flow`
 2. **SE testes forem insuficientes**:
    - Elabore/Construa uma suite de testes COMPREENSIVA, ABRANGENTE e PORMENORIZADA
    - Analise padrões. Limpe dead code, arquivos não referenciados, diretórios vazios, etc. Tenha cautela, portanto haja com parcimônia
@@ -81,6 +83,7 @@ argument-hint: [descrição da tarefa]
 - Padrão: desenvolvimento
 - Verifique configs em `neo4j-memory` e `memory`
 - Configure env vars, valide dependências
+- **Git Flow**: Inicie com `git-flow start-work` e finalize com `git-flow complete-feature`
 
 ### 10. Documentação
 - README, JSDoc/TSDoc, docs técnicas, diagramas, changelog
@@ -105,6 +108,7 @@ argument-hint: [descrição da tarefa]
 **Agilidade:** Use múltiplos agentes **SIMULTANEAMENTE** quando necessário
 
 ## MCPs
+- **git-flow** - Operações seguras de git: start-work, complete-feature, hotfix, etc (LOCAL)
 - **neo4j-memory** - Contexto, decisões, progresso, lembretes, etc
 - **memory** - Contexto, decisões, progresso, lembretes, etc 
 - **taskmanager** - Gerenciamento tarefas

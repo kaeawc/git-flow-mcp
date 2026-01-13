@@ -1,5 +1,21 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  "presets": {
+    "security-review": {
+      "name": "Security Review",
+      "description": "Focus on security analysis and code review",
+      "model": "meta-llama/llama-3.3-70b-instruct:free",
+      "mcp": ["git-flow", "design-patterns", "spotlight", "knip"],
+      "systemPrompt": "You are a security expert reviewing git-flow-mcp codebase. Focus on identifying vulnerabilities, secure coding patterns, and validating fixes. Use the MCP tools available for comprehensive analysis."
+    },
+    "development": {
+      "name": "Local Development",
+      "description": "Full development workflow with all tools",
+      "model": "mistralai/devstral-2512:free",
+      "mcp": ["git-flow", "neo4j-memory", "taskmanager", "knip", "zen", "spotlight", "design-patterns"],
+      "systemPrompt": "You are a developer working on git-flow-mcp. Use git-flow for operations, taskmanager for planning, knip for cleanup, and other tools as needed."
+    }
+  },
   "provider": {
     "openrouter": {
       "models": {
@@ -111,6 +127,12 @@
     }
   },
   "mcp": {
+    "git-flow": {
+      "type": "local",
+      "command": ["node", "/home/einar/Documentos/git-flow-mcp/dist/http.js"],
+      "enabled": true,
+      "description": "Git workflow operations - local build with security fixes"
+    },
     "design-patterns": {
       "type": "local",
       "command": ["node", "/home/einar/Documentos/design_patterns_mcp/dist/src/mcp-server.js"],

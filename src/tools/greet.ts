@@ -19,10 +19,11 @@ export const metadata: ToolMetadata = {
 };
 
 // Tool implementation
-export default async function greet({ name }: InferSchema<typeof schema>) {
-  const result = `Hello, ${name}!`;
+export default async function greet({ name = "" }: InferSchema<typeof schema>) {
+  const sanitizedName = name.trim();
+  const finalName = sanitizedName.length > 0 ? sanitizedName : "anonymous";
 
   return {
-    content: [{ type: "text", text: result }],
+    content: [{ type: "text", text: `Hello, ${finalName}! 👋` }],
   };
 }

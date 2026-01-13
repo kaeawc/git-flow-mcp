@@ -1,11 +1,11 @@
 import { z } from "zod";
 import { type ToolMetadata, type InferSchema } from "xmcp";
-import { 
-  executeGitCommand, 
+import {
+  executeGitCommand,
   executeCommandSafely,
-  validateBranchName, 
+  validateBranchName,
   validateSafeText,
-  sanitizeErrorMessage 
+  sanitizeErrorMessage
 } from "../utils/security";
 
 // Define the schema for tool parameters

@@ -136,17 +136,17 @@ export function sanitizeErrorMessage(error: unknown): string {
  * @param options - Execution options
  * @returns Promise with stdout, stderr, and success status
  */
+
 export async function executeCommandSafely(
   command: string,
   args: string[] = [],
   options: {
     cwd?: string;
-    encoding?: BufferEncoding;
     timeout?: number;
   } = {}
 ): Promise<{ stdout: string; stderr: string; success: boolean; error?: string }> {
   return new Promise((resolve) => {
-    const { cwd = process.cwd(), encoding = "utf8", timeout = 30000 } = options;
+    const { cwd = process.cwd(), timeout = 30000 } = options;
 
     // Validate command
     if (!command || typeof command !== "string") {
@@ -175,11 +175,8 @@ export async function executeCommandSafely(
     let stderr = "";
     let timedOut = false;
 
-    const child = spawn(command, validArgs, {
-      cwd,
-      encoding,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+
+    const child: any = spawn(command, validArgs, { cwd });
 
     // Set timeout
     const timeoutId = setTimeout(() => {
@@ -187,15 +184,15 @@ export async function executeCommandSafely(
       child.kill("SIGTERM");
     }, timeout);
 
-    child.stdout?.on("data", (data) => {
+    child.stdout.on("data", (data: Buffer) => {
       stdout += data.toString();
     });
 
-    child.stderr?.on("data", (data) => {
+    child.stderr.on("data", (data: Buffer) => {
       stderr += data.toString();
     });
 
-    child.on("close", (code) => {
+    child.on("close", (code: number | null) => {
       clearTimeout(timeoutId);
 
       if (timedOut) {
@@ -215,7 +212,7 @@ export async function executeCommandSafely(
       }
     });
 
-    child.on("error", (error) => {
+    child.on("error", (error: Error) => {
       clearTimeout(timeoutId);
       resolve({
         stdout: stdout.trim(),
