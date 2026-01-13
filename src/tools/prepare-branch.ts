@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { type ToolMetadata, type InferSchema } from "xmcp";
-import { execSync } from "child_process";
+import {
+  executeGitCommand,
+  validateBranchName,
+  sanitizeErrorMessage,
+} from "../utils/security";
 
 // Define the schema for tool parameters
 export const schema = {
@@ -24,45 +28,29 @@ export const metadata: ToolMetadata = {
   },
 };
 
-// Helper function to execute git commands safely
-function executeGitCommand(command: string): { stdout: string; success: boolean; error?: string } {
-  try {
-    const stdout = execSync(command, {
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-      cwd: process.cwd()
-    });
-    return { stdout: stdout.trim(), success: true };
-  } catch (error: any) {
-    return {
-      stdout: "",
-      success: false,
-      error: error.stderr?.toString() || error.message
-    };
-  }
-}
-
 // Helper function to check if branch exists locally
-function branchExistsLocally(branchName: string): boolean {
-  const result = executeGitCommand(`git branch --list "${branchName}"`);
-  return result.success && result.stdout.includes(branchName);
+async function branchExistsLocally(branchName: string): Promise<boolean> {
+  const validatedBranch = validateBranchName(branchName);
+  const result = await executeGitCommand(["branch", "--list", validatedBranch]);
+  return result.success && result.stdout.includes(validatedBranch);
 }
 
 // Helper function to check if branch exists on remote
-function branchExistsOnRemote(branchName: string): boolean {
-  const result = executeGitCommand(`git ls-remote --heads origin ${branchName}`);
+async function branchExistsOnRemote(branchName: string): Promise<boolean> {
+  const validatedBranch = validateBranchName(branchName);
+  const result = await executeGitCommand(["ls-remote", "--heads", "origin", validatedBranch]);
   return result.success && result.stdout.trim().length > 0;
 }
 
 // Helper function to get current branch
-function getCurrentBranch(): string | null {
-  const result = executeGitCommand("git branch --show-current");
+async function getCurrentBranch(): Promise<string | null> {
+  const result = await executeGitCommand(["branch", "--show-current"]);
   return result.success ? result.stdout : null;
 }
 
 // Helper function to check if working directory is clean
-function isWorkingDirectoryClean(): boolean {
-  const result = executeGitCommand("git status --porcelain");
+async function isWorkingDirectoryClean(): Promise<boolean> {
+  const result = await executeGitCommand(["status", "--porcelain"]);
   return result.success && result.stdout.trim() === "";
 }
 
@@ -80,18 +68,22 @@ export default async function prepareBranch({
   let stashCreated = false;
 
   try {
+    // Validate input
+    const validatedBranch = validateBranchName(branch);
+    const validatedBase = base ? validateBranchName(base) : "develop";
+
     // Verify we're in a git repository
-    const gitCheckResult = executeGitCommand("git rev-parse --git-dir");
+    const gitCheckResult = await executeGitCommand(["rev-parse", "--git-dir"]);
     if (!gitCheckResult.success) {
       throw new Error("Not in a git repository");
     }
 
-    const currentBranch = getCurrentBranch();
+    const currentBranch = await getCurrentBranch();
     steps.push(`Current branch: ${currentBranch || "detached HEAD"}`);
 
     // Handle uncommitted changes
-    if (!isWorkingDirectoryClean() && stashChanges && action !== "sync") {
-      const stashResult = executeGitCommand("git stash push -m 'Auto-stash by prepare_branch'");
+    if (!(await isWorkingDirectoryClean()) && stashChanges && action !== "sync") {
+      const stashResult = await executeGitCommand(["stash", "push", "-m", "Auto-stash by prepare_branch"]);
       if (stashResult.success) {
         steps.push("Stashed uncommitted changes");
         stashCreated = true;
@@ -101,7 +93,7 @@ export default async function prepareBranch({
     }
 
     // Fetch latest updates from remote
-    const fetchResult = executeGitCommand("git fetch origin");
+    const fetchResult = await executeGitCommand(["fetch", "origin"]);
     if (fetchResult.success) {
       steps.push("Fetched latest updates from remote");
     } else {
@@ -111,26 +103,26 @@ export default async function prepareBranch({
     // Execute action-specific logic
     switch (action) {
     case "create":
-      await handleCreateAction(branch, base, steps, warnings, syncStrategy);
+      await handleCreateAction(validatedBranch, validatedBase, steps, warnings, syncStrategy);
       break;
 
     case "checkout":
-      await handleCheckoutAction(branch, base, steps, warnings, syncStrategy);
+      await handleCheckoutAction(validatedBranch, validatedBase, steps, warnings, syncStrategy);
       break;
 
     case "sync":
-      await handleSyncAction(branch, base, steps, warnings, syncStrategy);
+      await handleSyncAction(validatedBranch, validatedBase, steps, warnings, syncStrategy);
       break;
     }
 
     // Push to remote if requested
     if (pushToRemote && action !== "sync") {
-      await handlePushToRemote(branch, steps, warnings);
+      await handlePushToRemote(validatedBranch, steps, warnings);
     }
 
     // Restore stashed changes if we're on the same branch
-    if (stashCreated && getCurrentBranch() === branch) {
-      const stashPopResult = executeGitCommand("git stash pop");
+    if (stashCreated && (await getCurrentBranch()) === validatedBranch) {
+      const stashPopResult = await executeGitCommand(["stash", "pop"]);
       if (stashPopResult.success) {
         steps.push("Restored previously stashed changes");
       } else {
@@ -138,13 +130,13 @@ export default async function prepareBranch({
       }
     }
 
-    const finalBranch = getCurrentBranch();
+    const finalBranch = await getCurrentBranch();
 
     return {
       content: [
         {
           type: "text",
-          text: `✅ Successfully ${action === "create" ? "created" : action === "checkout" ? "checked out" : "synced"} branch "${branch}"\n\n` +
+          text:                 `✅ Successfully ${action === "create" ? "created" : action === "checkout" ? "checked out" : "synced"} branch "${validatedBranch}"\n\n` +
                 `**Current branch:** ${finalBranch}\n\n` +
                 `**Steps performed:**\n${steps.map(step => `• ${step}`).join("\n")}` +
                 (warnings.length > 0 ? `\n\n**Warnings:**\n${warnings.map(w => `⚠️ ${w}`).join("\n")}` : "")
@@ -152,17 +144,17 @@ export default async function prepareBranch({
       ],
     };
 
-  } catch (error: any) {
+  } catch (error: unknown) {
     // If we created a stash, try to restore it
     if (stashCreated) {
-      executeGitCommand("git stash pop");
+      await executeGitCommand(["stash", "pop"]);
     }
 
     return {
       content: [
         {
           type: "text",
-          text: `❌ Failed to ${action} branch "${branch}": ${error.message}\n\n` +
+          text: `❌ Failed to ${action} branch "${validatedBranch}": ${sanitizeErrorMessage(error)}\n\n` +
                 `**Steps completed:**\n${steps.map(step => `• ${step}`).join("\n")}`
         }
       ],
@@ -172,17 +164,17 @@ export default async function prepareBranch({
 
 async function handleCreateAction(branch: string, base: string, steps: string[], warnings: string[], syncStrategy: string) {
   // Check if branch already exists
-  if (branchExistsLocally(branch)) {
+  if (await branchExistsLocally(branch)) {
     throw new Error(`Branch "${branch}" already exists locally`);
   }
 
   // Ensure base branch exists and is up to date
-  if (branchExistsOnRemote(base)) {
-    const baseCheckoutResult = executeGitCommand(`git checkout ${base}`);
+  if (await branchExistsOnRemote(base)) {
+    const baseCheckoutResult = await executeGitCommand(["checkout", base]);
     if (baseCheckoutResult.success) {
       steps.push(`Checked out base branch: ${base}`);
 
-      const pullResult = executeGitCommand(`git pull origin ${base}`);
+      const pullResult = await executeGitCommand(["pull", "origin", base]);
       if (pullResult.success) {
         steps.push("Updated base branch with latest changes");
       } else {
@@ -194,7 +186,7 @@ async function handleCreateAction(branch: string, base: string, steps: string[],
   }
 
   // Create and checkout new branch
-  const createResult = executeGitCommand(`git checkout -b ${branch}`);
+  const createResult = await executeGitCommand(["checkout", "-b", branch]);
   if (createResult.success) {
     steps.push(`Created and checked out new branch: ${branch}`);
   } else {
@@ -204,16 +196,16 @@ async function handleCreateAction(branch: string, base: string, steps: string[],
 
 async function handleCheckoutAction(branch: string, base: string, steps: string[], warnings: string[], syncStrategy: string) {
   // Check if branch exists locally
-  if (branchExistsLocally(branch)) {
-    const checkoutResult = executeGitCommand(`git checkout ${branch}`);
+  if (await branchExistsLocally(branch)) {
+    const checkoutResult = await executeGitCommand(["checkout", branch]);
     if (checkoutResult.success) {
       steps.push(`Checked out existing local branch: ${branch}`);
     } else {
       throw new Error(`Failed to checkout local branch: ${checkoutResult.error}`);
     }
-  } else if (branchExistsOnRemote(branch)) {
+  } else if (await branchExistsOnRemote(branch)) {
     // Branch exists on remote, create local tracking branch
-    const checkoutResult = executeGitCommand(`git checkout -b ${branch} origin/${branch}`);
+    const checkoutResult = await executeGitCommand(["checkout", "-b", branch, `origin/${branch}`]);
     if (checkoutResult.success) {
       steps.push(`Created local tracking branch from remote: ${branch}`);
     } else {
@@ -230,15 +222,15 @@ async function handleCheckoutAction(branch: string, base: string, steps: string[
 }
 
 async function handleSyncAction(branch: string, base: string, steps: string[], warnings: string[], syncStrategy: string) {
-  const currentBranch = getCurrentBranch();
+  const currentBranch = await getCurrentBranch();
 
   // If not already on target branch, checkout first
   if (currentBranch !== branch) {
-    if (!branchExistsLocally(branch)) {
+    if (!(await branchExistsLocally(branch))) {
       throw new Error(`Branch "${branch}" does not exist locally`);
     }
 
-    const checkoutResult = executeGitCommand(`git checkout ${branch}`);
+    const checkoutResult = await executeGitCommand(["checkout", branch]);
     if (checkoutResult.success) {
       steps.push(`Checked out branch: ${branch}`);
     } else {
@@ -252,7 +244,7 @@ async function handleSyncAction(branch: string, base: string, steps: string[], w
 
 async function handleSyncWithBase(branch: string, base: string, steps: string[], warnings: string[], syncStrategy: string) {
   // Ensure base branch is up to date
-  const fetchResult = executeGitCommand(`git fetch origin ${base}`);
+  const fetchResult = await executeGitCommand(["fetch", "origin", base]);
   if (fetchResult.success) {
     steps.push(`Fetched latest ${base} from remote`);
   } else {
@@ -262,7 +254,7 @@ async function handleSyncWithBase(branch: string, base: string, steps: string[],
   // Perform sync based on strategy
   let syncResult;
   if (syncStrategy === "rebase") {
-    syncResult = executeGitCommand(`git rebase origin/${base}`);
+    syncResult = await executeGitCommand(["rebase", `origin/${base}`]);
     if (syncResult.success) {
       steps.push(`Rebased ${branch} onto origin/${base}`);
     } else {
@@ -275,7 +267,7 @@ async function handleSyncWithBase(branch: string, base: string, steps: string[],
       }
     }
   } else {
-    syncResult = executeGitCommand(`git merge origin/${base}`);
+    syncResult = await executeGitCommand(["merge", `origin/${base}`]);
     if (syncResult.success) {
       steps.push(`Merged origin/${base} into ${branch}`);
     } else {
@@ -291,9 +283,9 @@ async function handleSyncWithBase(branch: string, base: string, steps: string[],
 
 async function handlePushToRemote(branch: string, steps: string[], warnings: string[]) {
   // Check if remote branch exists
-  if (!branchExistsOnRemote(branch)) {
+  if (!(await branchExistsOnRemote(branch))) {
     // Push and set up tracking
-    const pushResult = executeGitCommand(`git push -u origin ${branch}`);
+    const pushResult = await executeGitCommand(["push", "-u", "origin", branch]);
     if (pushResult.success) {
       steps.push(`Pushed branch to remote and set up tracking: ${branch}`);
     } else {
@@ -301,7 +293,7 @@ async function handlePushToRemote(branch: string, steps: string[], warnings: str
     }
   } else {
     // Just push to existing remote branch
-    const pushResult = executeGitCommand(`git push origin ${branch}`);
+    const pushResult = await executeGitCommand(["push", "origin", branch]);
     if (pushResult.success) {
       steps.push(`Pushed changes to remote branch: ${branch}`);
     } else {

@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { type ToolMetadata, type InferSchema } from "xmcp";
-import { execSync } from "child_process";
+import {
+  executeGitCommand,
+  validateBranchName,
+  sanitizeErrorMessage,
+} from "../utils/security";
 
 // Define the schema for tool parameters
 export const schema = {
@@ -23,67 +27,51 @@ export const metadata: ToolMetadata = {
   },
 };
 
-// Helper function to execute git commands safely
-function executeGitCommand(command: string): { stdout: string; success: boolean; error?: string } {
-  try {
-    const stdout = execSync(command, {
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-      cwd: process.cwd()
-    });
-    return { stdout: stdout.trim(), success: true };
-  } catch (error: any) {
-    return {
-      stdout: "",
-      success: false,
-      error: error.stderr?.toString() || error.message
-    };
-  }
-}
-
 // Helper function to get current branch
-function getCurrentBranch(): string | null {
-  const result = executeGitCommand("git branch --show-current");
+async function getCurrentBranch(): Promise<string | null> {
+  const result = await executeGitCommand(["branch", "--show-current"]);
   return result.success ? result.stdout : null;
 }
 
 // Helper function to check if branch exists
-function branchExists(branchName: string, remote = false): boolean {
-  const command = remote
-    ? `git ls-remote --heads origin ${branchName}`
-    : `git branch --list "${branchName}"`;
-  const result = executeGitCommand(command);
+async function branchExists(branchName: string, remote = false): Promise<boolean> {
+  const validatedBranch = validateBranchName(branchName);
+  let result;
 
   if (remote) {
+    result = await executeGitCommand(["ls-remote", "--heads", "origin", validatedBranch]);
     return result.success && result.stdout.trim().length > 0;
   } else {
-    return result.success && result.stdout.includes(branchName);
+    result = await executeGitCommand(["branch", "--list", validatedBranch]);
+    return result.success && result.stdout.includes(validatedBranch);
   }
 }
 
 // Helper function to check for conflicts
-function hasConflicts(): boolean {
-  const result = executeGitCommand("git diff --name-only --diff-filter=U");
+async function hasConflicts(): Promise<boolean> {
+  const result = await executeGitCommand(["diff", "--name-only", "--diff-filter=U"]);
   return result.success && result.stdout.trim().length > 0;
 }
 
 // Helper function to get conflict files
-function getConflictFiles(): string[] {
-  const result = executeGitCommand("git diff --name-only --diff-filter=U");
+async function getConflictFiles(): Promise<string[]> {
+  const result = await executeGitCommand(["diff", "--name-only", "--diff-filter=U"]);
   return result.success && result.stdout.trim()
     ? result.stdout.split("\n").filter(f => f.trim())
     : [];
 }
 
 // Helper function to check if working directory is clean
-function isWorkingDirectoryClean(): boolean {
-  const result = executeGitCommand("git status --porcelain");
+async function isWorkingDirectoryClean(): Promise<boolean> {
+  const result = await executeGitCommand(["status", "--porcelain"]);
   return result.success && result.stdout.trim() === "";
 }
 
 // Helper function to get ahead/behind info
-function getAheadBehindInfo(branch: string, baseBranch: string): { ahead: number; behind: number } {
-  const result = executeGitCommand(`git rev-list --left-right --count origin/${baseBranch}...${branch}`);
+async function getAheadBehindInfo(branch: string, baseBranch: string): Promise<{ ahead: number; behind: number }> {
+  const validatedBranch = validateBranchName(branch);
+  const validatedBaseBranch = validateBranchName(baseBranch);
+  const result = await executeGitCommand(["rev-list", "--left-right", "--count", `origin/${validatedBaseBranch}...${validatedBranch}`]);
   if (result.success && result.stdout.trim()) {
     const [behind, ahead] = result.stdout.split("\t").map(n => parseInt(n) || 0);
     return { ahead, behind };
@@ -104,40 +92,44 @@ export default async function syncWork({
   let conflicts: string[] = [];
 
   try {
+    // Validate input
+    const validatedTargetBranch = targetBranch ? validateBranchName(targetBranch) : undefined;
+    const validatedWithBranch = validateBranchName(withBranch);
+
     // Verify we're in a git repository
-    const gitCheckResult = executeGitCommand("git rev-parse --git-dir");
+    const gitCheckResult = await executeGitCommand(["rev-parse", "--git-dir"]);
     if (!gitCheckResult.success) {
       throw new Error("Not in a git repository");
     }
 
     // Determine target branch
-    const currentBranch = getCurrentBranch();
-    const actualTargetBranch = targetBranch || currentBranch;
+    const currentBranch = await getCurrentBranch();
+    const actualTargetBranch = validatedTargetBranch || (currentBranch ? validateBranchName(currentBranch) : null);
 
     if (!actualTargetBranch) {
       throw new Error("Cannot determine target branch (detached HEAD and no branch specified)");
     }
 
     steps.push(`Target branch: ${actualTargetBranch}`);
-    steps.push(`Syncing with: ${withBranch}`);
+    steps.push(`Syncing with: ${validatedWithBranch}`);
     steps.push(`Strategy: ${strategy}`);
 
     // Verify branches exist
-    if (!branchExists(actualTargetBranch)) {
+    if (!(await branchExists(actualTargetBranch))) {
       throw new Error(`Target branch "${actualTargetBranch}" does not exist locally`);
     }
 
-    if (!branchExists(withBranch, true)) {
-      throw new Error(`Source branch "${withBranch}" does not exist on remote`);
+    if (!(await branchExists(validatedWithBranch, true))) {
+      throw new Error(`Source branch "${validatedWithBranch}" does not exist on remote`);
     }
 
     // Ensure we're on the target branch
     if (currentBranch !== actualTargetBranch) {
-      if (!isWorkingDirectoryClean()) {
+      if (!(await isWorkingDirectoryClean())) {
         throw new Error("Working directory not clean. Commit or stash changes before switching branches.");
       }
 
-      const checkoutResult = executeGitCommand(`git checkout ${actualTargetBranch}`);
+      const checkoutResult = await executeGitCommand(["checkout", actualTargetBranch]);
       if (checkoutResult.success) {
         steps.push(`Checked out target branch: ${actualTargetBranch}`);
       } else {
@@ -146,23 +138,23 @@ export default async function syncWork({
     }
 
     // Fetch latest updates
-    const fetchResult = executeGitCommand(`git fetch origin ${withBranch}`);
+    const fetchResult = await executeGitCommand(["fetch", "origin", validatedWithBranch]);
     if (fetchResult.success) {
-      steps.push(`Fetched latest updates from origin/${withBranch}`);
+      steps.push(`Fetched latest updates from origin/${validatedWithBranch}`);
     } else {
       throw new Error(`Failed to fetch updates: ${fetchResult.error}`);
     }
 
     // Get ahead/behind info before sync
-    const beforeSync = getAheadBehindInfo(actualTargetBranch, withBranch);
-    steps.push(`Before sync: ${beforeSync.ahead} ahead, ${beforeSync.behind} behind origin/${withBranch}`);
+    const beforeSync = await getAheadBehindInfo(actualTargetBranch, validatedWithBranch);
+    steps.push(`Before sync: ${beforeSync.ahead} ahead, ${beforeSync.behind} behind origin/${validatedWithBranch}`);
 
     // Perform sync based on strategy
-    const syncResult = await performSync(actualTargetBranch, withBranch, strategy, steps, warnings);
+    const syncResult = await performSync(actualTargetBranch, validatedWithBranch, strategy, steps, warnings);
 
     // Handle conflicts if they occurred
-    if (!syncResult.success && hasConflicts()) {
-      conflicts = getConflictFiles();
+    if (!syncResult.success && (await hasConflicts())) {
+      conflicts = await getConflictFiles();
 
       if (autoResolve && conflicts.length > 0) {
         const resolveResult = await handleAutoResolve(conflicts, autoResolve, steps, warnings);
@@ -196,12 +188,12 @@ export default async function syncWork({
     }
 
     // Get ahead/behind info after sync
-    const afterSync = getAheadBehindInfo(actualTargetBranch, withBranch);
-    steps.push(`After sync: ${afterSync.ahead} ahead, ${afterSync.behind} behind origin/${withBranch}`);
+    const afterSync = await getAheadBehindInfo(actualTargetBranch, validatedWithBranch);
+    steps.push(`After sync: ${afterSync.ahead} ahead, ${afterSync.behind} behind origin/${validatedWithBranch}`);
 
     // Force push if requested and we have commits to push
     if (forcePush && afterSync.ahead > 0) {
-      const forcePushResult = executeGitCommand(`git push --force-with-lease origin ${actualTargetBranch}`);
+      const forcePushResult = await executeGitCommand(["push", "--force-with-lease", "origin", actualTargetBranch]);
       if (forcePushResult.success) {
         steps.push(`Force pushed changes to origin/${actualTargetBranch}`);
       } else {
@@ -209,7 +201,7 @@ export default async function syncWork({
       }
     }
 
-    const finalBranch = getCurrentBranch();
+    const finalBranch = await getCurrentBranch();
 
     return {
       content: [
@@ -226,12 +218,12 @@ export default async function syncWork({
       ],
     };
 
-  } catch (error: any) {
+  } catch (error: unknown) {
     return {
       content: [
         {
           type: "text",
-          text: `❌ Failed to sync work: ${error.message}\n\n` +
+          text: `❌ Failed to sync work: ${sanitizeErrorMessage(error)}\n\n` +
                 `**Steps completed:**\n${steps.map(step => `• ${step}`).join("\n")}` +
                 (conflicts.length > 0 ? `\n\n**Conflicted files:**\n${conflicts.map(f => `• ${f}`).join("\n")}` : "")
         }
@@ -285,10 +277,10 @@ async function handleAutoResolve(conflicts: string[], autoResolve: string, steps
 
     switch (autoResolve) {
     case "ours":
-      resolveResult = executeGitCommand(`git checkout --ours "${file}"`);
+      resolveResult = await executeGitCommand(["checkout", "--ours", file]);
       break;
     case "theirs":
-      resolveResult = executeGitCommand(`git checkout --theirs "${file}"`);
+      resolveResult = await executeGitCommand(["checkout", "--theirs", file]);
       break;
     case "smart":
       // Smart resolution: try to automatically resolve non-overlapping conflicts
@@ -300,7 +292,7 @@ async function handleAutoResolve(conflicts: string[], autoResolve: string, steps
     }
 
     if (resolveResult.success) {
-      const addResult = executeGitCommand(`git add "${file}"`);
+      const addResult = await executeGitCommand(["add", file]);
       if (addResult.success) {
         resolvedCount++;
         steps.push(`Auto-resolved conflict in ${file} using '${autoResolve}' strategy`);
@@ -319,10 +311,10 @@ async function attemptSmartResolve(file: string): Promise<{ success: boolean; er
   // This is a simplified smart resolution - in practice, this could be much more sophisticated
   try {
     // Try to resolve using git's built-in merge tools with preference for readability
-    const result = executeGitCommand(`git checkout --theirs "${file}"`);
+    const result = await executeGitCommand(["checkout", "--theirs", file]);
     return result;
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error: unknown) {
+    return { success: false, error: sanitizeErrorMessage(error) };
   }
 }
 
@@ -331,7 +323,7 @@ async function continueSyncOperation(strategy: string, steps: string[], warnings
 
   switch (strategy) {
   case "rebase":
-    result = executeGitCommand("git rebase --continue");
+    result = await executeGitCommand(["rebase", "--continue"]);
     if (result.success) {
       steps.push("Continued rebase after conflict resolution");
     }
@@ -339,7 +331,7 @@ async function continueSyncOperation(strategy: string, steps: string[], warnings
 
   case "merge":
     // For merge, conflicts are resolved by committing
-    result = executeGitCommand("git commit --no-edit");
+    result = await executeGitCommand(["commit", "--no-edit"]);
     if (result.success) {
       steps.push("Completed merge after conflict resolution");
     }

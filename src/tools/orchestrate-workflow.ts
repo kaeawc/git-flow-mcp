@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { type ToolMetadata, type InferSchema } from "xmcp";
-import { execSync } from "child_process";
+import { 
+  executeGitCommand, 
+  executeCommandSafely,
+  validateBranchName, 
+  validateSafeText,
+  sanitizeErrorMessage 
+} from "../utils/security";
 
 // Define the schema for tool parameters
 export const schema = {
@@ -36,36 +42,23 @@ export const metadata: ToolMetadata = {
 };
 
 // Helper function to execute commands safely
-function executeCommand(command: string, dryRun = false): { stdout: string; success: boolean; error?: string } {
+async function executeCommand(command: string, args: string[], dryRun = false): Promise<{ stdout: string; success: boolean; error?: string }> {
   if (dryRun) {
-    return { stdout: `[DRY RUN] Would execute: ${command}`, success: true };
+    return { stdout: `[DRY RUN] Would execute: ${command} ${args.join(" ")}`, success: true };
   }
 
-  try {
-    const stdout = execSync(command, {
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-      cwd: process.cwd()
-    });
-    return { stdout: stdout.trim(), success: true };
-  } catch (error: any) {
-    return {
-      stdout: "",
-      success: false,
-      error: error.stderr?.toString() || error.message
-    };
-  }
+  return await executeCommandSafely(command, args);
 }
 
 // Helper function to get current branch
-function getCurrentBranch(): string | null {
-  const result = executeCommand("git branch --show-current");
+async function getCurrentBranch(): Promise<string | null> {
+  const result = await executeGitCommand(["branch", "--show-current"]);
   return result.success ? result.stdout : null;
 }
 
 // Helper function to detect platform
-function detectPlatform(): "github" | "gitlab" | "unknown" {
-  const result = executeCommand("git remote get-url origin");
+async function detectPlatform(): Promise<"github" | "gitlab" | "unknown"> {
+  const result = await executeGitCommand(["remote", "get-url", "origin"]);
   if (!result.success) {return "unknown";}
 
   const url = result.stdout.toLowerCase();
@@ -101,8 +94,8 @@ function generateBranchName(ticket?: string, workflow?: string): string {
 }
 
 // Helper function to check if working directory is clean
-function isWorkingDirectoryClean(): boolean {
-  const result = executeCommand("git status --porcelain");
+async function isWorkingDirectoryClean(): Promise<boolean> {
+  const result = await executeGitCommand(["status", "--porcelain"]);
   return result.success && result.stdout.trim() === "";
 }
 
@@ -123,14 +116,30 @@ export default async function orchestrateWorkflow({
   const warnings: string[] = [];
 
   try {
+    // Validate inputs
+    if (branchName) {
+      validateBranchName(branchName);
+    }
+    if (targetBranch) {
+      validateBranchName(targetBranch);
+    }
+    if (message) {
+      validateSafeText(message, "message");
+    }
+    if (ticket) {
+      validateSafeText(ticket, "ticket");
+    }
+    assignReviewers.forEach((reviewer, i) => validateSafeText(reviewer, `assignReviewers[${i}]`));
+    labels.forEach((label, i) => validateSafeText(label, `labels[${i}]`));
+
     // Verify we're in a git repository
-    const gitCheckResult = executeCommand("git rev-parse --git-dir");
+    const gitCheckResult = await executeGitCommand(["rev-parse", "--git-dir"]);
     if (!gitCheckResult.success) {
       throw new Error("Not in a git repository");
     }
 
     // Detect platform
-    const platform = detectPlatform();
+    const platform = await detectPlatform();
     steps.push(`Platform: ${platform}`);
 
     if (dryRun) {
@@ -161,12 +170,12 @@ export default async function orchestrateWorkflow({
       throw new Error(`Unknown workflow: ${workflow}`);
     }
 
-  } catch (error: any) {
+  } catch (error: unknown) {
     return {
       content: [
         {
           type: "text",
-          text: `❌ Failed to orchestrate ${workflow}: ${error.message}\n\n` +
+          text: `❌ Failed to orchestrate ${workflow}: ${sanitizeErrorMessage(error)}\n\n` +
                 `**Steps completed:**\n${steps.map(step => `• ${step}`).join("\n")}`
         }
       ],
@@ -183,7 +192,7 @@ async function handleStartWork(
   steps: string[],
   warnings: string[]
 ) {
-  const currentBranch = getCurrentBranch();
+  const currentBranch = await getCurrentBranch();
   const workingBranch = branchName || generateBranchName(ticket, "start-work");
 
   steps.push(`Starting work on ${ticket ? `ticket ${ticket}` : "new feature"}`);
@@ -191,7 +200,7 @@ async function handleStartWork(
 
   // 1. Ensure we're on the target base branch and up to date
   if (currentBranch !== targetBranch) {
-    const checkoutResult = executeCommand(`git checkout ${targetBranch}`, dryRun);
+    const checkoutResult = await executeCommand("git", ["checkout", targetBranch], dryRun);
     if (checkoutResult.success) {
       steps.push(`Checked out base branch: ${targetBranch}`);
     } else {
@@ -200,7 +209,7 @@ async function handleStartWork(
   }
 
   // 2. Pull latest changes
-  const pullResult = executeCommand(`git pull origin ${targetBranch}`, dryRun);
+  const pullResult = await executeCommand("git", ["pull", "origin", targetBranch], dryRun);
   if (pullResult.success || dryRun) {
     steps.push(`Pulled latest changes from origin/${targetBranch}`);
   } else {
@@ -208,7 +217,7 @@ async function handleStartWork(
   }
 
   // 3. Create and checkout feature branch
-  const branchResult = executeCommand(`git checkout -b ${workingBranch}`, dryRun);
+  const branchResult = await executeCommand("git", ["checkout", "-b", workingBranch], dryRun);
   if (branchResult.success || dryRun) {
     steps.push(`Created and checked out branch: ${workingBranch}`);
   } else {
@@ -216,7 +225,7 @@ async function handleStartWork(
   }
 
   // 4. Push branch to remote to set up tracking
-  const pushResult = executeCommand(`git push -u origin ${workingBranch}`, dryRun);
+  const pushResult = await executeCommand("git", ["push", "-u", "origin", workingBranch], dryRun);
   if (pushResult.success || dryRun) {
     steps.push("Pushed branch to remote with tracking");
   } else {
@@ -258,7 +267,7 @@ async function handleCompleteFeature(
   steps: string[],
   warnings: string[]
 ) {
-  const currentBranch = getCurrentBranch();
+  const currentBranch = await getCurrentBranch();
   const workingBranch = branchName || currentBranch;
 
   if (!workingBranch) {
@@ -268,17 +277,17 @@ async function handleCompleteFeature(
   steps.push(`Completing feature on branch: ${workingBranch}`);
 
   // 1. Ensure working directory is clean
-  if (!dryRun && !isWorkingDirectoryClean()) {
+  if (!dryRun && !(await isWorkingDirectoryClean())) {
     throw new Error("Working directory is not clean. Commit or stash changes first.");
   }
 
   // 2. Sync with target branch
-  const syncResult = executeCommand(`git fetch origin ${targetBranch}`, dryRun);
+  const syncResult = await executeCommand("git", ["fetch", "origin", targetBranch], dryRun);
   if (syncResult.success || dryRun) {
     steps.push(`Fetched latest ${targetBranch}`);
   }
 
-  const rebaseResult = executeCommand(`git rebase origin/${targetBranch}`, dryRun);
+  const rebaseResult = await executeCommand("git", ["rebase", `origin/${targetBranch}`], dryRun);
   if (rebaseResult.success || dryRun) {
     steps.push(`Rebased onto origin/${targetBranch}`);
   } else {
@@ -288,18 +297,18 @@ async function handleCompleteFeature(
   // 3. Run tests if not skipped
   if (!skipTests) {
     // Check for common test commands
-    const hasPackageJson = executeCommand("test -f package.json").success;
-    const hasMakefile = executeCommand("test -f Makefile").success;
+    const hasPackageJson = await executeCommand("test", ["-f", "package.json"], dryRun);
+    const hasMakefile = await executeCommand("test", ["-f", "Makefile"], dryRun);
 
-    if (hasPackageJson && !dryRun) {
-      const testResult = executeCommand("npm test || pnpm test || yarn test");
+    if (hasPackageJson.success && !dryRun) {
+      const testResult = await executeCommandSafely("sh", ["-c", "npm test || pnpm test || yarn test"]);
       if (testResult.success) {
         steps.push("✅ Tests passed");
       } else {
         warnings.push("⚠️ Tests failed - consider fixing before creating PR");
       }
-    } else if (hasMakefile && !dryRun) {
-      const testResult = executeCommand("make test");
+    } else if (hasMakefile.success && !dryRun) {
+      const testResult = await executeCommandSafely("make", ["test"]);
       if (testResult.success) {
         steps.push("✅ Tests passed");
       } else {
@@ -313,7 +322,7 @@ async function handleCompleteFeature(
   }
 
   // 4. Push latest changes
-  const pushResult = executeCommand(`git push origin ${workingBranch}`, dryRun);
+  const pushResult = await executeCommand("git", ["push", "origin", workingBranch], dryRun);
   if (pushResult.success || dryRun) {
     steps.push(`Pushed changes to origin/${workingBranch}`);
   } else {
@@ -323,29 +332,31 @@ async function handleCompleteFeature(
   // 5. Create PR/MR
   if (platform !== "unknown") {
     const prTitle = message || `Complete: ${ticket || workingBranch}`;
-    let createCommand = "";
 
     if (platform === "github") {
-      createCommand = `gh pr create --title "${prTitle}" --base ${targetBranch} --head ${workingBranch}`;
+      const ghArgs = ["pr", "create", "--title", prTitle, "--base", targetBranch, "--head", workingBranch];
       if (assignReviewers.length > 0) {
-        createCommand += ` --reviewer ${assignReviewers.join(",")}`;
+        ghArgs.push("--reviewer", assignReviewers.join(","));
       }
       if (labels.length > 0) {
-        createCommand += ` --label ${labels.join(",")}`;
+        ghArgs.push("--label", labels.join(","));
+      }
+      const prResult = await executeCommand("gh", ghArgs, dryRun);
+      if (prResult.success || dryRun) {
+        steps.push(`Created PR: ${prTitle}`);
+      } else {
+        warnings.push(`Failed to create PR: ${prResult.error}`);
       }
     } else if (platform === "gitlab") {
-      createCommand = `glab mr create --title "${prTitle}" --target-branch ${targetBranch} --source-branch ${workingBranch}`;
+      const glArgs = ["mr", "create", "--title", prTitle, "--target-branch", targetBranch, "--source-branch", workingBranch];
       if (assignReviewers.length > 0) {
-        createCommand += ` --reviewer ${assignReviewers.join(",")}`;
+        glArgs.push("--reviewer", assignReviewers.join(","));
       }
-    }
-
-    if (createCommand) {
-      const prResult = executeCommand(createCommand, dryRun);
+      const prResult = await executeCommand("glab", glArgs, dryRun);
       if (prResult.success || dryRun) {
-        steps.push(`Created ${platform === "github" ? "PR" : "MR"}: ${prTitle}`);
+        steps.push(`Created MR: ${prTitle}`);
       } else {
-        warnings.push(`Failed to create ${platform === "github" ? "PR" : "MR"}: ${prResult.error}`);
+        warnings.push(`Failed to create MR: ${prResult.error}`);
       }
     }
   }
@@ -381,7 +392,7 @@ async function handleAddressFeedback(
   steps: string[],
   warnings: string[]
 ) {
-  const currentBranch = getCurrentBranch();
+  const currentBranch = await getCurrentBranch();
   const workingBranch = branchName || currentBranch;
 
   if (!workingBranch) {
@@ -393,7 +404,7 @@ async function handleAddressFeedback(
   // 1. Find associated PR
   let prNumber: number | null = null;
   if (platform === "github") {
-    const findPrResult = executeCommand(`gh pr list --head ${workingBranch} --json number --jq '.[0].number'`);
+    const findPrResult = await executeCommandSafely("gh", ["pr", "list", "--head", workingBranch, "--json", "number", "--jq", ".[0].number"]);
     if (findPrResult.success && findPrResult.stdout.trim() !== "null") {
       prNumber = parseInt(findPrResult.stdout.trim());
       steps.push(`Found PR #${prNumber} for branch ${workingBranch}`);
@@ -402,7 +413,7 @@ async function handleAddressFeedback(
 
   // 2. Get feedback if PR found
   if (prNumber && platform === "github") {
-    const feedbackResult = executeCommand(`gh pr view ${prNumber} --json comments,reviews`);
+    const feedbackResult = await executeCommandSafely("gh", ["pr", "view", prNumber.toString(), "--json", "comments,reviews"]);
     if (feedbackResult.success) {
       steps.push("Retrieved PR feedback for review");
       // Parse and identify unresolved feedback would go here
@@ -410,14 +421,14 @@ async function handleAddressFeedback(
   }
 
   // 3. Stage all changes (assuming user has made fixes)
-  const stageResult = executeCommand("git add .", dryRun);
+  const stageResult = await executeCommand("git", ["add", "."], dryRun);
   if (stageResult.success || dryRun) {
     steps.push("Staged all changes");
   }
 
   // 4. Commit changes
   const commitMessage = message || "Address code review feedback";
-  const commitResult = executeCommand(`git commit -m "${commitMessage}"`, dryRun);
+  const commitResult = await executeCommand("git", ["commit", "-m", commitMessage], dryRun);
   if (commitResult.success || dryRun) {
     steps.push(`Committed changes: ${commitMessage}`);
   } else if (!dryRun) {
@@ -425,14 +436,14 @@ async function handleAddressFeedback(
   }
 
   // 5. Push changes
-  const pushResult = executeCommand(`git push origin ${workingBranch}`, dryRun);
+  const pushResult = await executeCommand("git", ["push", "origin", workingBranch], dryRun);
   if (pushResult.success || dryRun) {
     steps.push(`Pushed updates to origin/${workingBranch}`);
   }
 
   // 6. Comment on PR
   if (prNumber && platform === "github") {
-    const commentResult = executeCommand(`gh pr comment ${prNumber} --body "Addressed review feedback"`, dryRun);
+    const commentResult = await executeCommand("gh", ["pr", "comment", prNumber.toString(), "--body", "Addressed review feedback"], dryRun);
     if (commentResult.success || dryRun) {
       steps.push("Added comment to PR about feedback being addressed");
     }
@@ -470,19 +481,19 @@ async function handleHotfix(
   steps.push("⚠️ HOTFIX WORKFLOW - Fast-track process");
 
   // 1. Checkout production/main branch
-  const checkoutResult = executeCommand(`git checkout ${targetBranch}`, dryRun);
+  const checkoutResult = await executeCommand("git", ["checkout", targetBranch], dryRun);
   if (checkoutResult.success || dryRun) {
     steps.push(`Checked out ${targetBranch}`);
   }
 
   // 2. Pull latest
-  const pullResult = executeCommand(`git pull origin ${targetBranch}`, dryRun);
+  const pullResult = await executeCommand("git", ["pull", "origin", targetBranch], dryRun);
   if (pullResult.success || dryRun) {
     steps.push(`Updated ${targetBranch}`);
   }
 
   // 3. Create hotfix branch
-  const branchResult = executeCommand(`git checkout -b ${workingBranch}`, dryRun);
+  const branchResult = await executeCommand("git", ["checkout", "-b", workingBranch], dryRun);
   if (branchResult.success || dryRun) {
     steps.push(`Created hotfix branch: ${workingBranch}`);
   }
@@ -492,11 +503,11 @@ async function handleHotfix(
   steps.push("📝 The workflow will continue after changes are committed");
 
   // 5. Check if there are changes to commit
-  if (!dryRun && !isWorkingDirectoryClean()) {
+  if (!dryRun && !(await isWorkingDirectoryClean())) {
     // Auto-commit if there are changes
-    const addResult = executeCommand("git add .");
+    const addResult = await executeCommand("git", ["add", "."], dryRun);
     const commitMsg = message || `Hotfix: ${ticket || "urgent fix"}`;
-    const commitResult = executeCommand(`git commit -m "${commitMsg}"`);
+    const commitResult = await executeCommand("git", ["commit", "-m", commitMsg], dryRun);
 
     if (addResult.success && commitResult.success) {
       steps.push(`Committed hotfix: ${commitMsg}`);
@@ -504,7 +515,7 @@ async function handleHotfix(
   }
 
   // 6. Push hotfix branch
-  const pushResult = executeCommand(`git push -u origin ${workingBranch}`, dryRun);
+  const pushResult = await executeCommand("git", ["push", "-u", "origin", workingBranch], dryRun);
   if (pushResult.success || dryRun) {
     steps.push("Pushed hotfix branch");
   }
@@ -512,7 +523,7 @@ async function handleHotfix(
   // 7. Create emergency PR
   if (platform === "github") {
     const prTitle = message || `HOTFIX: ${ticket || "Urgent fix"}`;
-    const createResult = executeCommand(`gh pr create --title "${prTitle}" --base ${targetBranch} --head ${workingBranch} --label hotfix`, dryRun);
+    const createResult = await executeCommand("gh", ["pr", "create", "--title", prTitle, "--base", targetBranch, "--head", workingBranch, "--label", "hotfix"], dryRun);
     if (createResult.success || dryRun) {
       steps.push(`Created emergency PR: ${prTitle}`);
     }
@@ -548,24 +559,24 @@ async function handleReleasePrep(
   steps.push(`Preparing release: ${releaseBranch}`);
 
   // 1. Create release branch from develop/staging
-  const checkoutResult = executeCommand("git checkout develop || git checkout staging", dryRun);
+  const checkoutResult = await executeCommandSafely("sh", ["-c", "git checkout develop || git checkout staging"]);
   if (checkoutResult.success || dryRun) {
     steps.push("Checked out source branch for release");
   }
 
-  const pullResult = executeCommand("git pull", dryRun);
+  const pullResult = await executeCommand("git", ["pull"], dryRun);
   if (pullResult.success || dryRun) {
     steps.push("Updated source branch");
   }
 
-  const branchResult = executeCommand(`git checkout -b ${releaseBranch}`, dryRun);
+  const branchResult = await executeCommand("git", ["checkout", "-b", releaseBranch], dryRun);
   if (branchResult.success || dryRun) {
     steps.push(`Created release branch: ${releaseBranch}`);
   }
 
   // 2. Version bump (if package.json exists)
-  const hasPackageJson = executeCommand("test -f package.json").success;
-  if (hasPackageJson && !dryRun) {
+  const hasPackageJson = await executeCommand("test", ["-f", "package.json"], dryRun);
+  if (hasPackageJson.success && !dryRun) {
     steps.push("📋 Consider running version bump (npm version patch/minor/major)");
   }
 
@@ -573,7 +584,7 @@ async function handleReleasePrep(
   steps.push("📋 Generate/update CHANGELOG.md with release notes");
 
   // 4. Push release branch
-  const pushResult = executeCommand(`git push -u origin ${releaseBranch}`, dryRun);
+  const pushResult = await executeCommand("git", ["push", "-u", "origin", releaseBranch], dryRun);
   if (pushResult.success || dryRun) {
     steps.push("Pushed release branch");
   }
@@ -581,7 +592,7 @@ async function handleReleasePrep(
   // 5. Create PR to main
   if (platform === "github") {
     const prTitle = message || `Release: ${releaseBranch}`;
-    const createResult = executeCommand(`gh pr create --title "${prTitle}" --base ${targetBranch} --head ${releaseBranch} --label release`, dryRun);
+    const createResult = await executeCommand("gh", ["pr", "create", "--title", prTitle, "--base", targetBranch, "--head", releaseBranch, "--label", "release"], dryRun);
     if (createResult.success || dryRun) {
       steps.push(`Created release PR: ${prTitle}`);
     }
@@ -610,13 +621,13 @@ async function handleCleanup(
   steps.push("🧹 Cleaning up merged branches and stale references");
 
   // 1. Fetch and prune
-  const fetchResult = executeCommand("git fetch --prune", dryRun);
+  const fetchResult = await executeCommand("git", ["fetch", "--prune"], dryRun);
   if (fetchResult.success || dryRun) {
     steps.push("Fetched and pruned remote references");
   }
 
   // 2. List merged branches
-  const mergedResult = executeCommand("git branch --merged main");
+  const mergedResult = await executeGitCommand(["branch", "--merged", "main"]);
   let mergedBranches: string[] = [];
 
   if (mergedResult.success && !dryRun) {
@@ -633,7 +644,7 @@ async function handleCleanup(
   // 3. Delete merged branches (with confirmation in real mode)
   if (mergedBranches.length > 0) {
     for (const branch of mergedBranches.slice(0, 5)) { // Limit to 5 for safety
-      const deleteResult = executeCommand(`git branch -d ${branch}`, dryRun);
+      const deleteResult = await executeGitCommand(["branch", "-d", branch], dryRun);
       if (deleteResult.success || dryRun) {
         steps.push(`Deleted merged branch: ${branch}`);
       } else {
@@ -647,13 +658,13 @@ async function handleCleanup(
   }
 
   // 4. Clean up git objects
-  const gcResult = executeCommand("git gc --prune=now", dryRun);
+  const gcResult = await executeCommand("git", ["gc", "--prune=now"], dryRun);
   if (gcResult.success || dryRun) {
     steps.push("Cleaned up git objects and optimized repository");
   }
 
   // 5. Show repository status
-  const statusResult = executeCommand("git status --short");
+  const statusResult = await executeGitCommand(["status", "--short"]);
   if (statusResult.success && statusResult.stdout.trim()) {
     steps.push(`Repository status: ${statusResult.stdout.split("\n").length} uncommitted changes`);
   } else {
